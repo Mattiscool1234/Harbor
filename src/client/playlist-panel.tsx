@@ -2,16 +2,19 @@ import { useState } from "react";
 import type { HarborPlaylist, PlaylistVideo } from "../shared/types";
 import { PLATFORM_LABEL, PLATFORMS } from "../shared/types";
 import { api } from "./api";
+import { Glyph, PlatformIcon } from "./icons";
 import { parsePlaylistText, type ImportedPlaylist } from "./playlist-import";
 
 export function ImportPlaylists({
   existing,
   onAdd,
   onToast,
+  bare = false,
 }: {
   existing: HarborPlaylist[];
   onAdd: (lists: HarborPlaylist[]) => void;
   onToast: (text: string) => void;
+  bare?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [note, setNote] = useState("");
@@ -71,13 +74,13 @@ export function ImportPlaylists({
 
   return (
     <div className="stack">
-      <button className="primary account-cta" type="button" onClick={() => setOpen((value) => !value)}>Import playlists</button>
-      {open && (
+      {!bare && <button className="primary account-cta" type="button" onClick={() => setOpen((value) => !value)}><Glyph name="upload" /> Import playlists</button>}
+      {(open || bare) && (
         <div className="stack">
           <p className="subline">YouTube can import playlists, Watch Later, and Liked after you sign in. Rumble and PeerTube playlists are pasted as a public link. Nothing is saved until you confirm.</p>
           <div className="row">
             {PLATFORMS.filter((platform) => platform === "youtube" || platform === "rumble" || platform === "peertube").map((platform) => (
-              <button key={platform} className="ghost" type="button" disabled={busy} onClick={() => fromAccount(platform)}>{PLATFORM_LABEL[platform]}</button>
+              <button key={platform} className="ghost" type="button" disabled={busy} onClick={() => fromAccount(platform)}><PlatformIcon id={platform} /> {PLATFORM_LABEL[platform]}</button>
             ))}
           </div>
           <input className="field" value={url} placeholder="Public YouTube, Rumble, or PeerTube playlist URL" onChange={(event) => setUrl(event.target.value)} />

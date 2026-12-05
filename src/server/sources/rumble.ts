@@ -1,22 +1,34 @@
 import type { VideoDetails, VideoItem } from "../../shared/types.js";
-import { formatDuration } from "../../shared/time.js";
-import { SourceError, cached, fetchJSON, fetchText } from "../http.js";
-import { signMedia } from "../media.js";
+import { SourceError, cached, fetchText } from "../http.js";
 import type { SourceModule } from "./types.js";
 
 const UA_NOTE =
-  "Rumble has no public sign-in API for other apps. A password form would just send your password through Harbor, and Rumble sits behind Cloudflare, which blocks a lot of servers. Subscriptions stay on this device. If Rumble answers, playback uses the direct file, not their embed.";
+  "Rumble has no public sign-in API for other apps. A password form would just send your password through Harbor. Playback uses Rumble's own player on your device. Subscriptions stay on this device.";
 
-interface EmbedJS {
-  title?: string;
-  author?: { name?: string; url?: string };
-  duration?: number;
-  i?: string;
-  ua?: {
-    mp4?: Record<string, string>;
-    hls?: { auto?: string } | string;
-    timeline?: Record<string, string>;
-  };
+function relayConfig(): { base: string; key: string } | null {
+  const base = (process.env.RUMBLE_RELAY_URL || "").trim().replace(/\/$/, "");
+  const key = (process.env.RUMBLE_RELAY_KEY || "").trim();
+  return base && key ? { base, key } : null;
+}
+
+export async function rumbleGetText(url: string, timeoutMs = 14000): Promise<string> {
+  const relay = relayConfig();
+  if (relay) {
+    const response = await fetch(`${relay.base}/?url=${encodeURIComponent(url)}`, {
+      headers: { "x-relay-key": relay.key, Accept: "text/html,application/json;q=0.9,*/*;q=0.8" },
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "follow",
+    });
+    const text = await response.text();
+    if (!response.ok) throw new SourceError(`${response.status} from the Rumble relay`, response.status === 404 ? "notfound" : "unavailable");
+    return text;
+  }
+  return fetchText(url, timeoutMs);
+}
+
+async function rumbleJSON<T>(url: string, timeoutMs = 8000): Promise<T> {
+  const text = await rumbleGetText(url, timeoutMs);
+  return JSON.parse(text) as T;
 }
 
 function abs(url: string): string {
@@ -67,52 +79,27 @@ function parseListing(html: string): VideoItem[] {
   return items;
 }
 
-async function embed(id: string): Promise<EmbedJS> {
-  return fetchJSON<EmbedJS>(`https://rumble.com/embedJS/u3/?request=video&ver=2&v=${encodeURIComponent(id)}`);
-}
-
 function embedIdFromHtml(html: string): string | null {
   return html.match(/rumble\.com\/embed\/([a-zA-Z0-9]+)/i)?.[1] || null;
 }
 
 /** Public page ids and embed ids usually match. oEmbed is the source of truth when Rumble answers. */
-export async function resolveRumbleEmbedId(id: string): Promise<string | null> {
+export async function resolveRumbleEmbed(id: string): Promise<{ embedId: string | null; title?: string; author?: string; thumbnail?: string }> {
   const fallback = /^v[0-9a-z]+$/i.test(id) ? id : null;
   const page = `https://rumble.com/${id}`;
   try {
-    const data = await fetchJSON<{ html?: string }>(
+    const data = await rumbleJSON<{ html?: string; title?: string; author_name?: string; thumbnail_url?: string }>(
       `https://rumble.com/api/Media/oembed.json?url=${encodeURIComponent(page)}`,
-      6000,
     );
-    const found = embedIdFromHtml(data.html || "");
-    if (found) return found;
-  } catch (error) {
-    if (error instanceof SourceError && error.code === "blocked") return fallback;
-  }
-  try {
-    const html = await fetchText(page, 6000);
-    const found = embedIdFromHtml(html);
-    if (found) return found;
+    return {
+      embedId: embedIdFromHtml(data.html || "") || fallback,
+      title: data.title,
+      author: data.author_name,
+      thumbnail: data.thumbnail_url,
+    };
   } catch {
-    /* page blocked or missing */
+    return { embedId: fallback };
   }
-  return fallback;
-}
-
-function streamsFrom(data: EmbedJS) {
-  const mp4 = data.ua?.mp4 || {};
-  const streams = Object.entries(mp4)
-    .map(([quality, url]) => ({
-      url,
-      proxyUrl: signMedia(url),
-      quality: `${quality}p`,
-      mime: "video/mp4",
-      hasVideo: true,
-      hasAudio: true,
-    }))
-    .sort((a, b) => parseInt(b.quality, 10) - parseInt(a.quality, 10));
-  const hls = typeof data.ua?.hls === "string" ? data.ua.hls : data.ua?.hls?.auto;
-  return { streams, hlsUrl: hls, hlsProxyUrl: hls ? signMedia(hls) : undefined };
 }
 
 export const rumble: SourceModule = {
@@ -122,51 +109,32 @@ export const rumble: SourceModule = {
   sessionNote: "There is no Rumble session to keep alive. Nothing from Rumble is stored on the server.",
   async search(query) {
     const html = await cached(`rumble-search:${query.toLowerCase()}`, 120_000, () =>
-      fetchText(`https://rumble.com/search/video?q=${encodeURIComponent(query)}`),
+      rumbleGetText(`https://rumble.com/search/video?q=${encodeURIComponent(query)}`),
     );
     const items = parseListing(html);
-    if (!items.length) throw new SourceError("Rumble didn't return any videos", "blocked");
+    if (!items.length) throw new SourceError("Rumble didn't return any videos", "unavailable");
     return { items };
   },
   async trending() {
-    const html = await cached("rumble-home", 180_000, () => fetchText("https://rumble.com/"));
-    return parseListing(html).slice(0, 20);
+    return [];
   },
   async live() {
-    try {
-      const html = await fetchText("https://rumble.com/browse/live");
-      return parseListing(html).map((item) => ({ ...item, live: true })).slice(0, 16);
-    } catch (error) {
-      if (error instanceof SourceError && error.code === "blocked") return [];
-      return [];
-    }
+    return [];
   },
   async video(id) {
-    let data: EmbedJS | null = null;
-    try {
-      data = await cached(`rumble-video:${id}`, 120_000, () => embed(id));
-    } catch {
-      data = null;
-    }
-    const embedId = await resolveRumbleEmbedId(id);
-    const chosen = data ? streamsFrom(data) : { streams: [], hlsUrl: undefined, hlsProxyUrl: undefined };
-    const blocked = !chosen.streams.length && !chosen.hlsUrl;
-    if (!data && !embedId) throw new SourceError("Rumble didn't include a playable file", "unavailable");
-    const authorHref = data?.author?.url || "";
-    const channelId = authorHref.split("/").filter(Boolean).pop() || "rumble";
+    const meta = await cached(`rumble-oembed:${id}`, 120_000, () => resolveRumbleEmbed(id));
+    if (!meta.embedId) throw new SourceError("Rumble didn't answer just now.", "unavailable");
     return {
       source: "rumble",
       id,
-      title: data?.title || "Rumble video",
-      thumbnail: data?.i,
-      durationSec: data?.duration,
-      durationText: formatDuration(data?.duration),
-      channel: { source: "rumble", id: channelId, name: data?.author?.name || "Rumble" },
+      title: meta.title || "Rumble video",
+      thumbnail: meta.thumbnail,
+      channel: { source: "rumble", id: "rumble", name: meta.author || "Rumble" },
+      streams: [],
       related: [],
-      ...chosen,
-      embed: embedId ? { provider: "rumble", kind: "video", id: embedId } : undefined,
-      playbackBlocked: blocked || undefined,
-      warning: blocked ? "Rumble is blocking this server. Harbor opened Rumble's player on your device instead." : undefined,
+      embed: { provider: "rumble", kind: "video", id: meta.embedId },
+      playbackBlocked: true,
+      warning: meta.title ? undefined : "Rumble didn't answer just now.",
     } satisfies VideoDetails;
   },
   async channel(id) {
@@ -174,7 +142,8 @@ export const rumble: SourceModule = {
     return { channel: { source: "rumble", id, name: page.items[0]?.channel.name || id } };
   },
   async channelVideos(id) {
-    const html = await fetchText(abs(id.startsWith("c/") || id.startsWith("user/") ? `/${id}` : `/c/${id}`));
+    const path = id.startsWith("c/") || id.startsWith("user/") ? `/${id}` : `/c/${id}`;
+    const html = await rumbleGetText(abs(path));
     const items = parseListing(html).map((item) => ({ ...item, channel: { source: "rumble" as const, id, name: id } }));
     return { items };
   },
