@@ -238,6 +238,32 @@ export const kick: SourceModule = {
   async reportWatch() {
     return "unsupported";
   },
+  async accountFollows(ctx) {
+    const saved = ctx.load<{ access_token?: string }>();
+    if (!saved?.access_token) return [];
+    const response = await fetch("https://kick.com/api/v2/channels/followed", {
+      headers: {
+        Authorization: `Bearer ${saved.access_token}`,
+        Accept: "application/json",
+        "User-Agent": "Mozilla/5.0",
+      },
+      signal: AbortSignal.timeout(12000),
+    }).catch(() => null);
+    if (!response?.ok) {
+      throw new SourceError("Kick doesn't share the channels you follow with other apps. Paste kick.com links instead.", "unavailable");
+    }
+    const data = (await response.json()) as { channels?: { slug?: string; user?: { username?: string } }[]; data?: { slug?: string; username?: string }[] };
+    const rows = data.channels || data.data || [];
+    return rows
+      .map((row) => {
+        const slug = row.slug || "";
+        if (!slug) return null;
+        const name = ("user" in row ? row.user?.username : undefined) || ("username" in row ? row.username : undefined) || slug;
+        return { source: "kick" as const, id: slug, name, handle: slug };
+      })
+      .filter((row): row is { source: "kick"; id: string; name: string; handle: string } => Boolean(row))
+      .slice(0, 200);
+  },
 };
 
 export async function finishKickLogin(state: string, code: string, ctx: AccountContext | null): Promise<void> {

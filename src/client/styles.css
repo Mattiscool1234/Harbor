@@ -208,6 +208,17 @@ img { max-width: 100%; display: block; }
 .track { position: absolute; left: 0; right: 0; top: 9px; height: 4px; background: rgba(255,255,255,.3); border-radius: 4px; overflow: hidden; }
 .track b { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); }
 .mark { position: absolute; top: 0; bottom: 0; opacity: 0.95; }
+.chapter-mark { position: absolute; top: -2px; width: 2px; height: 8px; background: #fff; }
+.chapter-now { margin: 8px 0 0; font-weight: 650; }
+.chapter-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow: auto; }
+.chapter-list button { width: 100%; text-align: left; background: transparent; border: 0; padding: 6px 0; }
+.chapter-list button.on { color: var(--accent); }
+.stamp { color: var(--accent); background: transparent; border: 0; padding: 0; font: inherit; }
+.comments { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.import-box { min-height: 96px; resize: vertical; }
+.import-list { max-height: 280px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.import-row input { margin-right: 6px; }
+.sheet-menu { display: flex; flex-direction: column; gap: 8px; }
 .scrub input { position: absolute; inset: 0; width: 100%; opacity: 0; margin: 0; }
 .time { font-variant-numeric: tabular-nums; font-size: 12px; color: #fff; }
 .controls select { background: rgba(255,255,255,.14); border: 0; border-radius: 8px; padding: 6px; }

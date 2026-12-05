@@ -1,9 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import QRCode from "qrcode";
-import type { AccountStatus, AuthStart, ChannelInfo, ChannelRef, HistoryEntry, LibraryBackup, PlatformId, UserSettings, VideoDetails, VideoItem } from "../shared/types";
+import type { AccountStatus, AuthStart, ChannelInfo, ChannelRef, CommentItem, HarborPlaylist, HistoryEntry, LibraryBackup, PlatformId, PlaylistVideo, UserSettings, VideoDetails, VideoItem } from "../shared/types";
 import { PLATFORM_LABEL, PLATFORMS } from "../shared/types";
-import { embedFrameSrc, routeEmbed } from "../shared/embed";
+import { embedFrameSrc, embedSrcAt, routeEmbed } from "../shared/embed";
+import { currentChapter, linkTimestamps, parseChapters } from "../shared/chapters";
 import { formatViews, formatWhen } from "../shared/time";
 import { api } from "./api";
 import { setProfileHeader } from "./api";
@@ -21,6 +22,7 @@ import {
   isWatched,
   loadHistory,
   loadLater,
+  loadPlaylists,
   loadProfiles,
   loadSettings,
   loadSubs,
@@ -28,12 +30,16 @@ import {
   progressOf,
   saveHistory,
   saveLater,
+  savePlaylists,
   saveProfiles,
   saveSettings,
   saveSubs,
+  videoToPlaylist,
   type Profile,
 } from "./library";
+import { ImportPlaylists } from "./playlist-panel";
 import { FilterBar } from "./filters";
+import { ImportSubscriptions } from "./import-panel";
 import { freshKeys, loadPlayerChoice, loadTabFilter, markSeen, passesFeedFilters, primeSeen, savePlayerChoice, saveTabFilter, updateAppBadge, type FilterTab, type TabFilter } from "./feed";
 import { EmbedFrame, Player } from "./player";
 import { enablePush, iosNeedsHomeScreen, syncPush } from "./push";
@@ -54,6 +60,8 @@ export function App() {
   const [subs, setSubs] = useState<ChannelRef[]>([]);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [later, setLater] = useState<HistoryEntry[]>([]);
+  const [playlists, setPlaylists] = useState<HarborPlaylist[]>([]);
+  const [playlistMenu, setPlaylistMenu] = useState<PlaylistVideo | null>(null);
   const [toast, setToast] = useState<Toast>(null);
   const [reauth, setReauth] = useState<string | null>(null);
   const [switcher, setSwitcher] = useState(false);
@@ -147,6 +155,7 @@ export function App() {
     setSubs(loadSubs(next.id));
     setHistory(loadHistory(next.id));
     setLater(loadLater(next.id));
+    setPlaylists(loadPlaylists(next.id));
     setProfiles(list);
   }
 
@@ -170,6 +179,11 @@ export function App() {
     if (!profile) return;
     setLater(next);
     saveLater(profile.id, next);
+  }
+  function updatePlaylists(next: HarborPlaylist[]) {
+    if (!profile) return;
+    setPlaylists(next);
+    savePlaylists(profile.id, next);
   }
 
   const showToast = useCallback((text: string, action?: Toast extends null ? never : NonNullable<Toast>["action"]) => {
@@ -233,11 +247,14 @@ export function App() {
     subs,
     history,
     later,
+    playlists,
     updateSettings,
     updateSubs,
     updateHistory,
     updateLater,
+    updatePlaylists,
     showToast,
+    openPlaylistMenu: (video: PlaylistVideo) => setPlaylistMenu(video),
     openSwitcher: () => setSwitcher(true),
     refreshProfiles: () => setProfiles(loadProfiles()),
   };
@@ -264,6 +281,7 @@ export function App() {
             <Route path="/downloads/play/:id" element={<OfflineWatch />} />
             <Route path="/history" element={<HistoryPage />} />
             <Route path="/later" element={<LaterPage />} />
+            <Route path="/playlist/:id" element={<PlaylistPage />} />
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="/guide" element={<GuidePage />} />
             <Route path="/watch/:source/:id" element={<WatchPage />} />
@@ -286,6 +304,7 @@ export function App() {
               }}
             />
           )}
+          {playlistMenu && <PlaylistMenu video={playlistMenu} onClose={() => setPlaylistMenu(null)} />}
           {toast && (
             <div className="toast" role="status">
               <span>{toast.text}</span>
@@ -310,11 +329,14 @@ interface LibraryBag {
   subs: ChannelRef[];
   history: HistoryEntry[];
   later: HistoryEntry[];
+  playlists: HarborPlaylist[];
   updateSettings: (s: UserSettings) => void;
   updateSubs: (s: ChannelRef[]) => void;
   updateHistory: (s: HistoryEntry[]) => void;
   updateLater: (s: HistoryEntry[]) => void;
+  updatePlaylists: (lists: HarborPlaylist[]) => void;
   showToast: (text: string) => void;
+  openPlaylistMenu: (video: PlaylistVideo) => void;
   openSwitcher: () => void;
   refreshProfiles: () => void;
 }
@@ -500,7 +522,9 @@ function Chips({ value, onChange }: { value: PlatformId | "all"; onChange: (valu
 }
 
 function Cards({ items, fresh }: { items: VideoItem[]; fresh?: Set<string> }) {
-  const { history } = useLibrary();
+  const { history, openPlaylistMenu } = useLibrary();
+  const hold = useRef(0);
+  const held = useRef(false);
   if (!items.length) return <p className="empty">Nothing here yet.</p>;
   return (
     <div className="cards">
@@ -510,7 +534,32 @@ function Cards({ items, fresh }: { items: VideoItem[]; fresh?: Set<string> }) {
         const href = item.id.startsWith("channel~") ? `/channel/${item.source}/${encodeURIComponent(item.id.slice(8))}` : `/watch/${item.source}/${encodeURIComponent(item.id)}`;
         const key = `${item.source}:${item.id}`;
         return (
-          <article className="card" key={key}>
+          <article
+            className="card"
+            key={key}
+            onContextMenu={(event) => {
+              if (item.id.startsWith("channel~")) return;
+              event.preventDefault();
+              openPlaylistMenu(videoToPlaylist(item));
+            }}
+            onPointerDown={() => {
+              if (item.id.startsWith("channel~")) return;
+              held.current = false;
+              window.clearTimeout(hold.current);
+              hold.current = window.setTimeout(() => {
+                held.current = true;
+                openPlaylistMenu(videoToPlaylist(item));
+              }, 550);
+            }}
+            onPointerUp={() => window.clearTimeout(hold.current)}
+            onPointerLeave={() => window.clearTimeout(hold.current)}
+            onClickCapture={(event) => {
+              if (!held.current) return;
+              event.preventDefault();
+              event.stopPropagation();
+              held.current = false;
+            }}
+          >
             <Link to={href} className="thumb">
               {item.thumbnail && <img src={item.thumbnail} alt="" referrerPolicy="no-referrer" />}
               {item.live && <span className="livepill">LIVE</span>}
@@ -678,7 +727,7 @@ function SearchPage() {
 }
 
 function SubscriptionsPage() {
-  const { settings, subs, history, profile } = useLibrary();
+  const { settings, subs, history, profile, updateSubs, showToast } = useLibrary();
   const [items, setItems] = useState<VideoItem[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -725,6 +774,7 @@ function SubscriptionsPage() {
           <p style={{ margin: 0 }}>Sign in to see your subscriptions.</p>
           <Link className="primary" to="/settings#accounts" style={{ alignSelf: "flex-start" }}>Sign in to platforms</Link>
           <p className="subline">You can also subscribe without signing in. Those follows stay on this device and show up here.</p>
+          <ImportSubscriptions existing={subs} onAdd={updateSubs} onToast={showToast} />
         </section>
       )}
       {loading && !items.length ? <p className="empty">Gathering videos…</p> : <Cards items={visible} fresh={fresh} />}
@@ -740,13 +790,22 @@ function WatchPage() {
   const [error, setError] = useState("");
   const [theater, setTheater] = useState(false);
   const [mode, setMode] = useState<"direct" | "embed" | null>(null);
+  const [clock, setClock] = useState(0);
+  const [seek, setSeek] = useState<{ n: number; seconds: number } | null>(null);
+  const [comments, setComments] = useState<CommentItem[]>([]);
+  const [params] = useSearchParams();
+  const playlistId = params.get("playlist") || "";
   const navigate = useNavigate();
   const embedNoted = useRef("");
+  const advanced = useRef("");
   useEffect(() => {
     setDetails(null);
     setError("");
     setMode(null);
     embedNoted.current = "";
+    setClock(0);
+    setComments([]);
+    api.comments(source, videoId).then(setComments).catch(() => setComments([]));
     api.video(source, videoId).then((data) => openVideo(data)).catch((err) => {
       const stub = stubDetails(source, videoId, err instanceof Error ? err.message : "Couldn't open that video");
       if (stub) openVideo(stub);
@@ -771,12 +830,22 @@ function WatchPage() {
     const items = loadHistory(lib.profile.id).filter((item) => !(item.source === next.source && item.id === next.id));
     items.unshift(next);
     lib.updateHistory(items);
+    if (completed && duration > 0 && position / duration >= 0.98 && playlistId) {
+      const hop = `${details.source}:${details.id}`;
+      if (advanced.current !== hop) {
+        advanced.current = hop;
+        const list = lib.playlists.find((item) => item.id === playlistId);
+        const index = list?.items.findIndex((item) => item.source === details.source && item.id === details.id) ?? -1;
+        const following = index >= 0 ? list?.items[index + 1] : undefined;
+        if (following) navigate(`/watch/${following.source}/${encodeURIComponent(following.id)}?playlist=${playlistId}`);
+      }
+    }
     if (details.source === "youtube" || details.source === "twitch" || details.source === "kick") {
       const videoKey = details.id.startsWith("live~") ? details.channel.id : details.id;
       if (!navigator.onLine) queueWatch(details.source, videoKey, position);
       else api.watchPing(details.source, videoKey, position).catch(() => queueWatch(details.source, videoKey, position));
     }
-  }, [details, lib.profile.id]);
+  }, [details, lib.profile.id, lib.playlists, playlistId, navigate]);
   const target = details ? details.embed || routeEmbed(source, videoId) : null;
   const startAt = findHistory(lib.history, source, videoId);
   const saved = lib.later.some((item) => item.source === source && item.id === videoId);
@@ -792,6 +861,20 @@ function WatchPage() {
     setMode(next);
     if (isPlatform(source)) savePlayerChoice(source, next);
   }
+  const chapters = details?.chapters?.length ? details.chapters : parseChapters(details?.description || "");
+  const chapterName = currentChapter(chapters, clock)?.title;
+  function seekTo(seconds: number) {
+    setClock(seconds);
+    const next = { n: Date.now(), seconds };
+    if (mode === "embed" && target) {
+      const jumped = embedSrcAt(embedFrameSrc(target, window.location.hostname), seconds);
+      if (!jumped) {
+        lib.showToast("This embedded player can't jump to a timestamp.");
+        return;
+      }
+    }
+    setSeek(next);
+  }
   return (
     <>
       <Header title="" back />
@@ -799,7 +882,7 @@ function WatchPage() {
       {details && (
         <div className={`watch-layout ${theater ? "theater" : ""}`}>
           {mode === "embed" && target ? (
-            <EmbedFrame title={details.title} src={embedFrameSrc(target, location.hostname)} />
+            <EmbedFrame title={details.title} src={embedFrameSrc(target, location.hostname)} seekTo={seek} />
           ) : (
             <Player
               details={details}
@@ -810,7 +893,22 @@ function WatchPage() {
               onTheater={() => setTheater((value) => !value)}
               onProgress={onProgress}
               onStreamFailed={target ? () => chooseMode("embed") : undefined}
+              chapters={chapters}
+              seekTo={seek}
+              onClock={setClock}
             />
+          )}
+          {mode === "embed" && chapterName && <p className="chapter-now">{chapterName}</p>}
+          {chapters.length > 0 && (
+            <ol className="chapter-list">
+              {chapters.map((chapter) => (
+                <li key={`${chapter.start}-${chapter.title}`}>
+                  <button className={currentChapter(chapters, clock)?.start === chapter.start ? "on" : ""} type="button" onClick={() => seekTo(chapter.start)}>
+                    {formatStamp(chapter.start)} {chapter.title}
+                  </button>
+                </li>
+              ))}
+            </ol>
           )}
           {target && (
             <div className="player-tools">
@@ -841,10 +939,22 @@ function WatchPage() {
                   {saved ? "Saved" : "Watch later"}
                 </button>
                 <button className="ghost" type="button" onClick={() => shareCurrent(details, lib.showToast)}>Share</button>
+                <button className="ghost" type="button" onClick={() => lib.openPlaylistMenu(videoToPlaylist(details))}>Add to playlist</button>
               </div>
             </div>
             <DownloadBar details={details} profileId={lib.profile.id} onMessage={lib.showToast} />
-            {details.description && <p className="desc">{details.description.slice(0, 1200)}</p>}
+            {details.description && <RichText text={details.description.slice(0, 8000)} onSeek={seekTo} />}
+            {comments.length > 0 && (
+              <div className="comments">
+                <div className="section-label">Comments</div>
+                {comments.map((comment, index) => (
+                  <div key={`${comment.author}-${index}`}>
+                    <strong>{comment.author}</strong>
+                    <RichText text={comment.text} onSeek={seekTo} />
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
           <div className="related">
             <div className="section-label">Up next</div>
@@ -854,6 +964,25 @@ function WatchPage() {
       )}
       <button className="text-btn" type="button" onClick={() => navigate("/")}>Home</button>
     </>
+  );
+}
+
+function formatStamp(seconds: number) {
+  const whole = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor((whole % 3600) / 60);
+  const secs = whole % 60;
+  const clock = `${minutes}:${String(secs).padStart(2, "0")}`;
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}` : clock;
+}
+
+function RichText({ text, onSeek }: { text: string; onSeek: (seconds: number) => void }) {
+  return (
+    <p className="desc">
+      {linkTimestamps(text).map((part, index) => part.seconds === undefined ? <span key={index}>{part.text}</span> : (
+        <button key={index} className="stamp" type="button" onClick={() => onSeek(part.seconds || 0)}>{part.text}</button>
+      ))}
+    </p>
   );
 }
 
@@ -923,18 +1052,24 @@ function AccountsPanel({
   accounts,
   auth,
   switchFor,
+  existingSubs,
   onSwitch,
   onSignIn,
   onSignOut,
   onUse,
+  onImport,
+  onToast,
 }: {
   accounts: AccountStatus[];
   auth: AuthStart | null;
   switchFor: PlatformId | null;
+  existingSubs: ChannelRef[];
   onSwitch: (platform: PlatformId | null) => void;
   onSignIn: (platform: PlatformId) => void;
   onSignOut: (account: AccountStatus) => void;
   onUse: (account: AccountStatus) => void;
+  onImport: (channels: ChannelRef[]) => void;
+  onToast: (text: string) => void;
 }) {
   const canSignIn = new Set<PlatformId>(["youtube", "twitch", "kick"]);
   return (
@@ -989,6 +1124,7 @@ function AccountsPanel({
         </div>
       )}
       {auth?.mode === "unavailable" && <p className="warning">{auth.message}</p>}
+      <ImportSubscriptions existing={existingSubs} onAdd={onImport} onToast={onToast} />
     </section>
   );
 }
@@ -1046,6 +1182,118 @@ function ChannelPage() {
   );
 }
 
+function PlaylistLibrary() {
+  const lib = useLibrary();
+  const [name, setName] = useState("");
+  return (
+    <div className="panel stack">
+      <div className="spread"><strong>Playlists</strong><span className="subline">On this device</span></div>
+      <form className="row" onSubmit={(event) => {
+        event.preventDefault();
+        const title = name.trim();
+        if (!title) return;
+        lib.updatePlaylists([{ id: crypto.randomUUID().replace(/-/g, "").slice(0, 12), name: title, items: [], updatedAt: new Date().toISOString() }, ...lib.playlists]);
+        setName("");
+      }}>
+        <input className="field" value={name} placeholder="New playlist" onChange={(event) => setName(event.target.value)} />
+        <button className="ghost" type="submit">Create</button>
+      </form>
+      {lib.playlists.map((list) => (
+        <Link className="spread" key={list.id} to={`/playlist/${list.id}`}>
+          <span>{list.name}</span>
+          <span className="subline">{list.items.length}</span>
+        </Link>
+      ))}
+      <ImportPlaylists existing={lib.playlists} onAdd={lib.updatePlaylists} onToast={lib.showToast} />
+    </div>
+  );
+}
+
+function PlaylistPage() {
+  const { id = "" } = useParams();
+  const lib = useLibrary();
+  const navigate = useNavigate();
+  const list = lib.playlists.find((item) => item.id === id);
+  const [name, setName] = useState(list?.name || "");
+  if (!list) return <><Header title="Playlist" back /><p className="empty">That playlist isn't on this profile.</p></>;
+  function save(next: HarborPlaylist) {
+    lib.updatePlaylists(lib.playlists.map((item) => item.id === next.id ? next : item));
+  }
+  function move(index: number, delta: number) {
+    const items = [...list!.items];
+    const target = index + delta;
+    if (target < 0 || target >= items.length) return;
+    const [item] = items.splice(index, 1);
+    items.splice(target, 0, item);
+    save({ ...list!, items, updatedAt: new Date().toISOString() });
+  }
+  const first = list.items[0];
+  return (
+    <>
+      <Header title={list.name} back />
+      <div className="stack">
+        <form className="row" onSubmit={(event) => { event.preventDefault(); save({ ...list, name: name.trim() || list.name, updatedAt: new Date().toISOString() }); }}>
+          <input className="field" value={name} onChange={(event) => setName(event.target.value)} />
+          <button className="ghost" type="submit">Rename</button>
+        </form>
+        <div className="row">
+          {first && <Link className="primary" to={`/watch/${first.source}/${encodeURIComponent(first.id)}?playlist=${list.id}`}>Play all</Link>}
+          <button className="ghost" type="button" onClick={() => { lib.updatePlaylists(lib.playlists.filter((item) => item.id !== list.id)); navigate("/library"); }}>Delete</button>
+        </div>
+        {list.items.map((item, index) => (
+          <div className="list-row" key={`${item.source}:${item.id}`}>
+            <Link to={`/watch/${item.source}/${encodeURIComponent(item.id)}?playlist=${list.id}`}>{item.thumbnail ? <img src={item.thumbnail} alt="" referrerPolicy="no-referrer" /> : <span />}</Link>
+            <Link to={`/watch/${item.source}/${encodeURIComponent(item.id)}?playlist=${list.id}`}><strong>{item.title}</strong><div className="subline">{item.channelName} · {PLATFORM_LABEL[item.source]}</div></Link>
+            <div className="row">
+              <button className="text-btn" type="button" onClick={() => move(index, -1)} aria-label="Move up">Up</button>
+              <button className="text-btn" type="button" onClick={() => move(index, 1)} aria-label="Move down">Down</button>
+              <button className="text-btn" type="button" onClick={() => save({ ...list, items: list.items.filter((_, itemIndex) => itemIndex !== index), updatedAt: new Date().toISOString() })}>Remove</button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function PlaylistMenu({ video, onClose }: { video: PlaylistVideo; onClose: () => void }) {
+  const lib = useLibrary();
+  const [name, setName] = useState("");
+  function add(listId: string) {
+    lib.updatePlaylists(lib.playlists.map((list) => {
+      if (list.id !== listId) return list;
+      if (list.items.some((item) => item.source === video.source && item.id === video.id)) return list;
+      return { ...list, items: [...list.items, video], updatedAt: new Date().toISOString() };
+    }));
+    lib.showToast("Added to playlist");
+    onClose();
+  }
+  return (
+    <div className="sheet-backdrop" onClick={onClose}>
+      <div className="sheet sheet-menu" onClick={(event) => event.stopPropagation()} role="dialog" aria-label="Add to playlist">
+        <div className="spread"><strong>Add to playlist</strong><button className="text-btn" type="button" onClick={onClose}>Close</button></div>
+        <p>{video.title}</p>
+        {lib.playlists.length === 0 && <p className="subline">No playlists yet.</p>}
+        {lib.playlists.map((list) => (
+          <button key={list.id} className="ghost" type="button" onClick={() => add(list.id)}>{list.name}</button>
+        ))}
+        <form className="row" onSubmit={(event) => {
+          event.preventDefault();
+          const title = name.trim();
+          if (!title) return;
+          const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+          lib.updatePlaylists([{ id, name: title, items: [video], updatedAt: new Date().toISOString() }, ...lib.playlists]);
+          lib.showToast("Playlist created");
+          onClose();
+        }}>
+          <input className="field" value={name} placeholder="New playlist" onChange={(event) => setName(event.target.value)} />
+          <button className="primary" type="submit">Create</button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 function LibraryPage() {
   const lib = useLibrary();
   return (
@@ -1054,6 +1302,7 @@ function LibraryPage() {
       <div className="stack">
         <Link className="panel spread" to="/history"><span>History</span><span className="subline">{lib.history.length}</span></Link>
         <Link className="panel spread" to="/later"><span>Watch later</span><span className="subline">{lib.later.length}</span></Link>
+        <PlaylistLibrary />
         <div className="panel">
           <div className="spread"><strong>Subscriptions</strong><span className="subline">On this device</span></div>
           {lib.subs.length === 0 && (
@@ -1173,6 +1422,7 @@ function SettingsPage() {
           accounts={accounts}
           auth={auth}
           switchFor={switchFor}
+          existingSubs={lib.subs}
           onSwitch={setSwitchFor}
           onSignIn={beginSignIn}
           onSignOut={async (account) => {
@@ -1185,6 +1435,8 @@ function SettingsPage() {
             window.dispatchEvent(new Event("harbor-refresh"));
             lib.showToast(`${PLATFORM_LABEL[account.platform]} is now ${account.name || "the other account"}`);
           }}
+          onImport={lib.updateSubs}
+          onToast={lib.showToast}
         />
         <section className="panel stack" id="follows">
           <strong>Follows on this device</strong>
@@ -1265,7 +1517,7 @@ function SettingsPage() {
         </section>
         <section className="panel stack">
           <strong>Move this profile to another device</strong>
-          <p className="subline">The file and the short code include subscriptions, history, watch later, and settings. They do not include YouTube, Twitch, or Kick sign-in.</p>
+          <p className="subline">Export everything includes subscriptions, playlists, history, watch later, and settings. It does not include YouTube, Twitch, or Kick sign-in.</p>
           <div className="row">
             <button
               className="ghost"
@@ -1280,7 +1532,7 @@ function SettingsPage() {
                 URL.revokeObjectURL(url);
               }}
             >
-              Export file
+              Export everything
             </button>
             <label className="ghost" style={{ display: "inline-flex", alignItems: "center" }}>
               Import file
@@ -1297,6 +1549,7 @@ function SettingsPage() {
                   lib.updateSubs(loadSubs(lib.profile.id));
                   lib.updateHistory(loadHistory(lib.profile.id));
                   lib.updateLater(loadLater(lib.profile.id));
+                  lib.updatePlaylists(loadPlaylists(lib.profile.id));
                   lib.showToast("Imported");
                 }}
               />
@@ -1425,6 +1678,7 @@ function SyncPage() {
             lib.updateSubs(loadSubs(lib.profile.id));
             lib.updateHistory(loadHistory(lib.profile.id));
             lib.updateLater(loadLater(lib.profile.id));
+            lib.updatePlaylists(loadPlaylists(lib.profile.id));
             setMessage("Added to this profile.");
           } catch (error) {
             setMessage(error instanceof Error ? error.message : "That code didn't work");

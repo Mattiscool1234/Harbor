@@ -1,4 +1,4 @@
-import type { AuthStart, ChannelInfo, PageResult, PlatformId, VideoDetails, VideoItem } from "../../shared/types.js";
+import type { AuthStart, ChannelInfo, ChannelRef, HarborPlaylist, PageResult, PlatformId, VideoDetails, VideoItem } from "../../shared/types.js";
 
 export interface AccountContext {
   deviceHash: string;
@@ -25,5 +25,8 @@ export interface SourceModule {
   pollAuth?(ctx: AccountContext): Promise<{ done: boolean; name?: string; message: string }>;
   logout?(ctx: AccountContext): Promise<void>;
   accountSubscriptions?(ctx: AccountContext): Promise<VideoItem[]>;
+  /** Channels this signed-in account follows, for import onto the device. */
+  accountFollows?(ctx: AccountContext): Promise<ChannelRef[]>;
+  accountPlaylists?(ctx: AccountContext): Promise<Pick<HarborPlaylist, "name" | "items">[]>;
   reportWatch?(ctx: AccountContext, videoId: string, positionSec: number): Promise<"ok" | "expired" | "unsupported">;
 }

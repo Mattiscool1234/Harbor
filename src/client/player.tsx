@@ -1,6 +1,8 @@
 import Hls from "hls.js";
 import { useEffect, useRef, useState, type PointerEvent } from "react";
-import type { SponsorAction, SponsorSegment, VideoDetails } from "../shared/types";
+import type { Chapter, SponsorAction, SponsorSegment, VideoDetails } from "../shared/types";
+import { currentChapter } from "../shared/chapters";
+import { embedSrcAt } from "../shared/embed";
 import { formatDuration } from "../shared/time";
 import { api } from "./api";
 import { SPONSOR_CATEGORIES } from "./library";
@@ -17,6 +19,9 @@ export function Player({
   onTheater,
   onProgress,
   onStreamFailed,
+  chapters = [],
+  seekTo,
+  onClock,
   sourceUrl,
   sourceMime,
 }: {
@@ -28,6 +33,9 @@ export function Player({
   onTheater: () => void;
   onProgress: (position: number, duration: number, completed: boolean) => void;
   onStreamFailed?: () => void;
+  chapters?: Chapter[];
+  seekTo?: { n: number; seconds: number } | null;
+  onClock?: (seconds: number) => void;
   sourceUrl?: string;
   sourceMime?: string;
 }) {
@@ -70,6 +78,14 @@ export function Player({
     }
     api.segments(details.id).then(setSegments).catch(() => setSegments([]));
   }, [details.id, details.source]);
+
+  useEffect(() => {
+    if (!seekTo) return;
+    const el = (audioOnly ? audioRef.current : videoRef.current) as HTMLMediaElement | null;
+    if (!el) return;
+    el.currentTime = seekTo.seconds;
+    el.play().catch(() => undefined);
+  }, [seekTo?.n, audioOnly]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -160,6 +176,7 @@ export function Player({
       const time = el.currentTime || 0;
       const length = el.duration || duration || 0;
       setCurrent(time);
+      onClock?.(time);
       setPlaying(!el.paused);
       if (length > 0 && time - lastTime.current < 2 && time >= lastTime.current) {
         const active = segments.find((segment) => time >= segment.start && time < segment.end - 0.35 && !ignored.current.has(segment.id));
@@ -392,6 +409,10 @@ export function Player({
                   ),
                 )}
               <b style={{ width: `${pct}%` }} />
+              {length > 0 &&
+                chapters.map((chapter) => (
+                  <i key={chapter.start} className="chapter-mark" style={{ left: `${(chapter.start / length) * 100}%` }} title={chapter.title} />
+                ))}
             </div>
             <input
               aria-label="Seek"
@@ -433,6 +454,7 @@ export function Player({
           </button>
         </div>
       </div>
+      {chapters.length > 0 && <p className="chapter-now">{currentChapter(chapters, current)?.title || chapters[0].title}</p>}
       {toast && (
         <div className="toast" role="status">
           <span>{toast.text}</span>
@@ -456,13 +478,26 @@ function labelOf(category: string) {
   return LABELS[category] || category;
 }
 
-export function EmbedFrame({ title, src }: { title: string; src: string }) {
+export function EmbedFrame({ title, src, seekTo }: { title: string; src: string; seekTo?: { n: number; seconds: number } | null }) {
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const [liveSrc, setLiveSrc] = useState(src);
+  useEffect(() => setLiveSrc(src), [src]);
+  useEffect(() => {
+    if (!seekTo) return;
+    const frame = frameRef.current;
+    if (src.includes("youtube") && frame?.contentWindow) {
+      frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "seekTo", args: [seekTo.seconds, true] }), "*");
+    }
+    const next = embedSrcAt(src, seekTo.seconds);
+    if (next) setLiveSrc(next);
+  }, [seekTo?.n, src]);
   return (
     <div className="player-shell">
       <div className="player-frame">
         <iframe
+          ref={frameRef}
           className="embed-frame"
-          src={src}
+          src={liveSrc}
           title={title}
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen; web-share"
           allowFullScreen

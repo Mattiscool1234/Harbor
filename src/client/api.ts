@@ -1,4 +1,4 @@
-import type { AccountStatus, AuthStart, ChannelInfo, FeedResponse, PlatformAccountInfo, SponsorSegment, VideoDetails, VideoItem } from "../shared/types";
+import type { AccountStatus, AuthStart, ChannelInfo, ChannelRef, CommentItem, FeedResponse, PlatformAccountInfo, PlaylistVideo, SponsorSegment, VideoDetails, VideoItem } from "../shared/types";
 import type { VaultDelta } from "../shared/vault";
 import { applyVaultDelta, loadVault } from "./vault";
 
@@ -66,6 +66,7 @@ export const api = {
   search: (q: string, platforms: string[]) => request<FeedResponse>("/api/search", { q, platforms }),
   live: (platforms: string[]) => request<FeedResponse>("/api/live", { platforms }),
   video: (source: string, id: string) => request<VideoDetails>(`/api/video?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`),
+  comments: (source: string, id: string) => request<CommentItem[]>(`/api/comments?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`),
   channel: (source: string, id: string) =>
     request<ChannelInfo & { items: VideoItem[]; error?: string }>(`/api/channel?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`),
   segments: (videoId: string) => request<SponsorSegment[]>(`/api/sponsorblock?v=${encodeURIComponent(videoId)}`),
@@ -75,6 +76,9 @@ export const api = {
   pollAuth: (platform: string, accountId: string) =>
     request<{ done: boolean; name?: string; message: string }>(`/api/accounts/${platform}/poll`, { accountId }, { vault: true }),
   logout: (platform: string, accountId: string) => request(`/api/accounts/${platform}/logout`, { accountId }, { vault: true }),
+  follows: (platform: string) => request<{ channels: ChannelRef[]; message?: string }>(`/api/accounts/${platform}/follows`, {}, { vault: true }),
+  accountPlaylists: (platform: string) => request<{ playlists: { name: string; items: PlaylistVideo[] }[]; message?: string }>(`/api/accounts/${platform}/playlists`, {}, { vault: true }),
+  playlistUrl: (url: string) => request<{ playlists: { name: string; items: PlaylistVideo[] }[]; message?: string }>("/api/playlists/url", { url }),
   watchPing: (platform: string, videoId: string, position: number) =>
     request(`/api/accounts/${platform}/watch`, { videoId, position }, { vault: true }),
   claimKick: (ticket: string) => request<{ vault?: VaultDelta }>("/api/accounts/kick/claim", { ticket }),

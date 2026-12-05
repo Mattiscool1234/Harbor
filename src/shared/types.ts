@@ -53,8 +53,21 @@ export interface EmbedTarget {
   id: string;
 }
 
+export interface Chapter {
+  start: number;
+  title: string;
+}
+
+export interface CommentItem {
+  author: string;
+  text: string;
+  publishedText?: string;
+}
+
 export interface VideoDetails extends VideoItem {
   description?: string;
+  chapters?: Chapter[];
+  comments?: CommentItem[];
   streams: StreamChoice[];
   hlsUrl?: string;
   hlsProxyUrl?: string;
@@ -95,6 +108,23 @@ export interface SponsorSegment {
   end: number;
 }
 
+export interface PlaylistVideo {
+  source: PlatformId;
+  id: string;
+  title: string;
+  thumbnail?: string;
+  channelName: string;
+  channelId: string;
+  durationSec?: number;
+}
+
+export interface HarborPlaylist {
+  id: string;
+  name: string;
+  items: PlaylistVideo[];
+  updatedAt: string;
+}
+
 export interface LibraryBackup {
   version: 1;
   exportedAt: string;
@@ -102,6 +132,7 @@ export interface LibraryBackup {
   history: HistoryEntry[];
   watchLater: HistoryEntry[];
   settings: UserSettings;
+  playlists?: HarborPlaylist[];
 }
 
 export interface HistoryEntry {

@@ -24,7 +24,7 @@ export function routeEmbed(source: string, id: string): EmbedTarget | null {
 export function embedFrameSrc(target: EmbedTarget, parentHost: string): string {
   const parent = parentHost.replace(/:\d+$/, "") || "localhost";
   if (target.provider === "youtube") {
-    return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(target.id)}?playsinline=1`;
+    return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(target.id)}?playsinline=1&enablejsapi=1`;
   }
   if (target.provider === "rumble") {
     return `https://rumble.com/embed/${encodeURIComponent(target.id)}/`;
@@ -36,6 +36,30 @@ export function embedFrameSrc(target: EmbedTarget, parentHost: string): string {
     return `https://player.twitch.tv/?${params.toString()}`;
   }
   return `https://player.kick.com/${encodeURIComponent(target.id)}`;
+}
+
+/** Start-time URL for embeds that honor one. Kick's player does not. */
+export function embedSrcAt(src: string, seconds: number): string | null {
+  const whole = String(Math.max(0, Math.floor(seconds)));
+  let url: URL;
+  try {
+    url = new URL(src);
+  } catch {
+    return null;
+  }
+  if (url.hostname.includes("youtube")) {
+    url.searchParams.set("start", whole);
+    return url.toString();
+  }
+  if (url.hostname.includes("rumble.com")) {
+    url.searchParams.set("t", whole);
+    return url.toString();
+  }
+  if (url.hostname === "player.twitch.tv" && url.searchParams.has("video")) {
+    url.searchParams.set("time", `${whole}s`);
+    return url.toString();
+  }
+  return null;
 }
 
 export const EMBED_FRAME_CSP =

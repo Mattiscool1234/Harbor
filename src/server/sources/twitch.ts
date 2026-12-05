@@ -290,6 +290,28 @@ export const twitch: SourceModule = {
       }).catch(() => undefined);
     }
   },
+  async accountFollows(ctx) {
+    const token = await freshTwitch(ctx);
+    if (!token) return [];
+    const user = await helix<{ data: { id: string }[] }>("https://api.twitch.tv/helix/users", token);
+    const userId = user.data?.[0]?.id;
+    if (!userId) return [];
+    const found: { source: "twitch"; id: string; name: string; handle: string }[] = [];
+    let cursor = "";
+    for (let page = 0; page < 4 && found.length < 200; page++) {
+      const followed = await helix<{ data: { broadcaster_login: string; broadcaster_name: string }[]; pagination?: { cursor?: string } }>(
+        `https://api.twitch.tv/helix/channels/followed?user_id=${userId}&first=100${cursor ? `&after=${encodeURIComponent(cursor)}` : ""}`,
+        token,
+      );
+      for (const row of followed.data || []) {
+        if (!row.broadcaster_login) continue;
+        found.push({ source: "twitch", id: row.broadcaster_login, name: row.broadcaster_name || row.broadcaster_login, handle: row.broadcaster_login });
+      }
+      cursor = followed.pagination?.cursor || "";
+      if (!cursor) break;
+    }
+    return found;
+  },
   async accountSubscriptions(ctx) {
     const token = await freshTwitch(ctx);
     if (!token) return [];

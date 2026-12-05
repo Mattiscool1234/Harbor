@@ -6,12 +6,15 @@ import { Hono } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import type { PlatformId, VideoItem } from "../shared/types.js";
 import { PLATFORMS } from "../shared/types.js";
+import { parseChapters } from "../shared/chapters.js";
 import { EMBED_FRAME_CSP, routeEmbed } from "../shared/embed.js";
-import { warningFrom, SourceError } from "./http.js";
+import { warningFrom, SourceError, fetchJSON } from "./http.js";
 import { proxyMedia, readMediaToken } from "./media.js";
+import { resolvePublicPlaylist } from "./public-playlist.js";
 import { pushConfigured, upsertPushDevice } from "./push-store.js";
 import { byDate, dedupe, interleave, sourceFor, sources } from "./sources/index.js";
 import { finishKickLogin, kickPending } from "./sources/kick.js";
+import { youtubeComments } from "./sources/youtube.js";
 import type { AccountContext } from "./sources/types.js";
 import type { VaultBox, VaultDelta } from "../shared/vault.js";
 import { assertEnv, gateMatches, openBox, passcodeOk, saveSync, sealBox, signGate, takeSync } from "./store.js";
@@ -277,7 +280,12 @@ app.get("/api/video", async (c) => {
   const id = c.req.query("id") || "";
   if (!source || !id) return c.json({ error: "Missing video" }, 400);
   try {
-    return c.json(await source.video(id));
+    const details = await source.video(id);
+    if (!details.chapters?.length) {
+      const chapters = parseChapters(details.description || "");
+      if (chapters.length) details.chapters = chapters;
+    }
+    return c.json(details);
   } catch (error) {
     const missing = error instanceof SourceError && error.code === "notfound";
     const embed = missing ? null : routeEmbed(source.id, id);
@@ -300,6 +308,30 @@ app.get("/api/video", async (c) => {
     }
     return c.json({ error: error instanceof Error ? error.message : "Couldn't open that video" }, missing ? 404 : 502);
   }
+});
+
+app.get("/api/comments", async (c) => {
+  const source = c.req.query("source") || "";
+  const id = c.req.query("id") || "";
+  try {
+    if (source === "youtube" && id) return c.json(await youtubeComments(id));
+    if (source === "peertube" && id.includes("~")) {
+      const [host, uuid] = id.split("~");
+      const data = await fetchJSON<{ data?: { account?: { displayName?: string }; text?: string; createdAt?: string }[] }>(
+        `https://${host}/api/v1/videos/${encodeURIComponent(uuid)}/comment-threads?count=30`,
+      );
+      return c.json(
+        (data.data || []).slice(0, 40).map((row) => ({
+          author: row.account?.displayName || "PeerTube",
+          text: (row.text || "").replace(/<[^>]+>/g, "").trim(),
+          publishedText: row.createdAt,
+        })).filter((row) => row.text),
+      );
+    }
+  } catch {
+    /* comments are optional */
+  }
+  return c.json([]);
 });
 
 app.get("/api/push/key", (c) => {
@@ -423,6 +455,81 @@ app.post("/api/accounts/:platform/poll", async (c) => {
     return c.json({ ...result, vault: vaultDelta(vault) });
   } catch (error) {
     return c.json({ done: false, message: safeMessage(error) });
+  }
+});
+
+app.post("/api/playlists/url", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { url?: string };
+  if (!body.url?.trim()) return c.json({ playlists: [], message: "Paste a playlist link." }, 400);
+  try {
+    const playlist = await resolvePublicPlaylist(body.url);
+    return c.json({ playlists: [playlist] });
+  } catch (error) {
+    return c.json({ playlists: [], message: safeMessage(error) });
+  }
+});
+
+app.post("/api/accounts/:platform/playlists", async (c) => {
+  const source = sourceFor(c.req.param("platform"));
+  const body = (await c.req.json().catch(() => ({}))) as { vault?: unknown };
+  const vault = parseVault(body.vault);
+  if (!source) return c.json({ playlists: [], message: "That site isn't in Harbor." }, 400);
+  if (!source.accountPlaylists) {
+    const message =
+      source.id === "rumble"
+        ? "Rumble has no playlist list for other apps. Paste a public rumble playlist link instead."
+        : source.id === "peertube"
+          ? "PeerTube playlists stay on each site. Paste a public playlist link instead."
+          : `${source.label} doesn't share playlists with Harbor.`;
+    return c.json({ playlists: [], message, vault: vaultDelta(vault) });
+  }
+  const ctx = accountContext(c, source.id, vault);
+  if (!ctx) return c.json({ playlists: [], message: `Sign in to ${source.label} on this profile first.`, vault: vaultDelta(vault) });
+  try {
+    const playlists = await source.accountPlaylists(ctx);
+    return c.json({
+      playlists,
+      message: playlists.length ? undefined : `No ${source.label} playlists came back.`,
+      vault: vaultDelta(vault),
+    });
+  } catch (error) {
+    const message = safeMessage(error);
+    if (/auth|expired|revoked|invalid_grant|sign in/i.test(message)) {
+      return c.json({ reauth: true, platform: source.id, playlists: [], message, vault: vaultDelta(vault) }, 401);
+    }
+    return c.json({ playlists: [], message, vault: vaultDelta(vault) });
+  }
+});
+
+app.post("/api/accounts/:platform/follows", async (c) => {
+  const source = sourceFor(c.req.param("platform"));
+  const body = (await c.req.json().catch(() => ({}))) as { vault?: unknown };
+  const vault = parseVault(body.vault);
+  if (!source) return c.json({ channels: [], message: "That site isn't in Harbor." }, 400);
+  if (!source.accountFollows) {
+    const message =
+      source.id === "rumble"
+        ? "Rumble has no follows list for other apps. Paste rumble.com/c/ links instead."
+        : source.id === "peertube"
+          ? "PeerTube logins stay on each site. Paste channel URLs or import a file."
+          : `${source.label} doesn't share follows with Harbor. Paste channel links instead.`;
+    return c.json({ channels: [], message, vault: vaultDelta(vault) });
+  }
+  const ctx = accountContext(c, source.id, vault);
+  if (!ctx) return c.json({ channels: [], message: `Sign in to ${source.label} on this profile first.`, vault: vaultDelta(vault) });
+  try {
+    const channels = await source.accountFollows(ctx);
+    return c.json({
+      channels,
+      message: channels.length ? undefined : `No ${source.label} follows came back.`,
+      vault: vaultDelta(vault),
+    });
+  } catch (error) {
+    const message = safeMessage(error);
+    if (/auth|expired|revoked|invalid_grant|sign in/i.test(message)) {
+      return c.json({ reauth: true, platform: source.id, channels: [], message, vault: vaultDelta(vault) }, 401);
+    }
+    return c.json({ channels: [], message, vault: vaultDelta(vault) });
   }
 });
 
