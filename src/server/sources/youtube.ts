@@ -1,5 +1,6 @@
 import { Innertube } from "youtubei.js";
-import type { ChannelRef, VideoDetails, VideoItem } from "../../shared/types.js";
+import type { Chapter, ChannelRef, CommentItem, PlaylistVideo, VideoDetails, VideoItem } from "../../shared/types.js";
+import { parseChapters } from "../../shared/chapters.js";
 import { formatDuration, formatViews, parseDuration, parseRelativeDate, parseViewCount } from "../../shared/time.js";
 import { SourceError, cached, fetchJSON } from "../http.js";
 import { signMedia } from "../media.js";
@@ -196,14 +197,18 @@ export const youtube: SourceModule = {
     const related = ((data.relatedStreams || []) as Record<string, unknown>[]).map(fromPiped).filter((item): item is VideoItem => Boolean(item)).slice(0, 16);
     const uploaderUrl = String(data.uploaderUrl || "");
     const duration = typeof data.duration === "number" ? data.duration : undefined;
-    if (!chosen.streams.length && !chosen.hlsUrl) {
-      throw new SourceError("YouTube didn't give this server a playable stream. The file is often blocked on datacenter addresses.", "blocked");
-    }
+    const blocked = !chosen.streams.length && !chosen.hlsUrl;
+    const low = !blocked && chosen.streams.every((stream) => parseInt(stream.quality, 10) <= 360);
+    const description = String(data.description || "");
+    let chapters = chaptersFromPiped(data, duration);
+    if (!chapters.length) chapters = await chaptersFromPlayer(id).catch(() => [] as Chapter[]);
+    if (!chapters.length) chapters = parseChapters(description);
     return {
       source: "youtube",
       id,
       title: String(data.title || "Untitled"),
-      description: String(data.description || ""),
+      description,
+      chapters,
       thumbnail: String(data.thumbnailUrl || ytThumb(id)),
       durationSec: duration,
       durationText: formatDuration(duration),
@@ -214,9 +219,13 @@ export const youtube: SourceModule = {
       channel: channelRef(uploaderUrl.split("/").pop(), String(data.uploader || "YouTube"), data.uploaderAvatar ? String(data.uploaderAvatar) : undefined),
       related,
       ...chosen,
-      warning: chosen.streams.every((stream) => parseInt(stream.quality, 10) <= 360)
-        ? "This server can only get a low-resolution YouTube file right now. Playback is still the direct stream, not the YouTube player, so YouTube's ads don't run."
-        : undefined,
+      embed: { provider: "youtube", kind: data.livestream ? "live" : "video", id },
+      playbackBlocked: blocked || undefined,
+      warning: blocked
+        ? "YouTube is blocking this server. Harbor opened YouTube's player on your device instead."
+        : low
+          ? "This server can only get a low-resolution YouTube file right now. Playback is still the direct stream, not the YouTube player, so YouTube's ads don't run."
+          : undefined,
     } satisfies VideoDetails;
   },
   async channel(id) {
@@ -311,6 +320,53 @@ export const youtube: SourceModule = {
     const feed = await yt.getSubscriptionsFeed();
     return ((feed.videos || []) as unknown as Record<string, unknown>[]).map(fromInnertube).filter((item): item is VideoItem => Boolean(item)).slice(0, 40);
   },
+  async accountFollows(ctx) {
+    const yt = await signedTube(ctx);
+    const found: ChannelRef[] = [];
+    const seen = new Set<string>();
+    let feed = await yt.getChannelsFeed();
+    for (let page = 0; page < 5 && found.length < 200; page++) {
+      for (const node of feed.channels || []) {
+        const row = node as { id?: string; author?: { id?: string; name?: string; avatar_thumbnail_url?: string; best_thumbnail?: { url?: string } } };
+        const id = row.author?.id || row.id || "";
+        if (!/^UC[\w-]{20,}$/.test(id) || seen.has(id)) continue;
+        seen.add(id);
+        found.push({
+          source: "youtube",
+          id,
+          name: row.author?.name || id,
+          avatar: row.author?.avatar_thumbnail_url || row.author?.best_thumbnail?.url,
+        });
+      }
+      if (!feed.has_continuation) break;
+      feed = await feed.getContinuation();
+    }
+    return found;
+  },
+  async accountPlaylists(ctx) {
+    const yt = await signedTube(ctx);
+    const lists: { name: string; items: PlaylistVideo[] }[] = [];
+    const seen = new Set<string>();
+    async function take(id: string, fallback: string) {
+      if (seen.has(id)) return;
+      seen.add(id);
+      try {
+        const read = await readYtPlaylist(yt, id, fallback);
+        if (read.items.length) lists.push(read);
+      } catch {
+        /* skip a list that YouTube wouldn't open */
+      }
+    }
+    await take("WL", "Watch Later");
+    await take("LL", "Liked");
+    const feed = await yt.getPlaylists().catch(() => null);
+    for (const node of feed?.playlists || []) {
+      const row = node as { id?: string; title?: { text?: string } };
+      if (!row.id || lists.length >= 12) break;
+      await take(row.id, row.title?.text || "Playlist");
+    }
+    return lists;
+  },
   async reportWatch(ctx, videoId, positionSec) {
     try {
       const yt = await signedTube(ctx);
@@ -370,6 +426,107 @@ async function signedTube(ctx: { load<T>(): T | null; save(data: unknown, meta: 
     throw error;
   }
   return yt;
+}
+
+function chaptersFromPiped(data: Record<string, unknown>, duration?: number): Chapter[] {
+  const rows = data.chapters;
+  if (!Array.isArray(rows)) return [];
+  const chapters = rows
+    .map((row) => {
+      const item = row as { title?: string; start?: number };
+      let start = typeof item.start === "number" ? item.start : Number(item.start);
+      if (!Number.isFinite(start)) return null;
+      if (duration && duration > 0 && start > duration * 5) start = Math.floor(start / 1000);
+      return { start: Math.max(0, Math.floor(start)), title: String(item.title || "Chapter").trim() };
+    })
+    .filter((item): item is Chapter => Boolean(item?.title));
+  return chapters.length >= 1 ? chapters : [];
+}
+
+async function chaptersFromPlayer(id: string): Promise<Chapter[]> {
+  const yt = await tube();
+  const info = await yt.getInfo(id);
+  const bar = info.player_overlays?.decorated_player_bar?.player_bar as { markers_map?: { value?: { chapters?: { title?: { text?: string }; time_range_start_millis?: number }[] } }[] } | undefined;
+  const markers = bar?.markers_map || [];
+  for (const marker of markers) {
+    const rows = marker.value?.chapters;
+    if (!rows?.length) continue;
+    return rows.map((chapter) => ({
+      start: Math.max(0, Math.floor((chapter.time_range_start_millis || 0) / 1000)),
+      title: chapter.title?.text || "Chapter",
+    }));
+  }
+  return [];
+}
+
+export async function youtubeComments(id: string): Promise<CommentItem[]> {
+  const data = await piped<{ comments?: { author?: string; commentText?: string; commentedTime?: string }[] }>(`/comments/${encodeURIComponent(id)}`);
+  return (data.comments || []).slice(0, 40).map((comment) => ({
+    author: comment.author || "YouTube",
+    text: plainComment(comment.commentText || ""),
+    publishedText: comment.commentedTime,
+  })).filter((comment) => comment.text);
+}
+
+function plainComment(value: string) {
+  return value.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").trim();
+}
+
+function ytText(value: unknown): string {
+  if (!value) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "object" && value && "text" in value && typeof (value as { text?: unknown }).text === "string") return (value as { text: string }).text;
+  return "";
+}
+
+async function readYtPlaylist(yt: Innertube, id: string, fallback: string): Promise<{ name: string; items: PlaylistVideo[] }> {
+  let page = await yt.getPlaylist(id);
+  const name = page.info.title || fallback;
+  const items: PlaylistVideo[] = [];
+  for (let n = 0; n < 3 && items.length < 80; n++) {
+    for (const node of page.items || []) {
+      const row = node as { id?: string; title?: unknown; author?: { name?: string; id?: string }; thumbnails?: { url?: string }[]; duration?: { seconds?: number } };
+      const videoId = row.id || "";
+      if (!/^[\w-]{6,}$/.test(videoId)) continue;
+      items.push({
+        source: "youtube",
+        id: videoId,
+        title: ytText(row.title) || videoId,
+        thumbnail: row.thumbnails?.[0]?.url,
+        channelName: row.author?.name || "YouTube",
+        channelId: row.author?.id || "youtube",
+        durationSec: row.duration?.seconds,
+      });
+    }
+    if (!page.has_continuation) break;
+    page = await page.getContinuation();
+  }
+  return { name, items };
+}
+
+export async function youtubePublicPlaylist(id: string): Promise<{ name: string; items: PlaylistVideo[] }> {
+  try {
+    const data = await piped<Record<string, unknown>>(`/playlists/${encodeURIComponent(id)}`);
+    const items = ((data.relatedStreams || data.videos || []) as Record<string, unknown>[]).map(fromPiped).filter((item): item is VideoItem => Boolean(item));
+    if (items.length) {
+      return {
+        name: String(data.name || data.title || "YouTube playlist"),
+        items: items.map((item) => ({
+          source: "youtube" as const,
+          id: item.id,
+          title: item.title,
+          thumbnail: item.thumbnail,
+          channelName: item.channel.name,
+          channelId: item.channel.id,
+          durationSec: item.durationSec,
+        })),
+      };
+    }
+  } catch {
+    /* innertube below */
+  }
+  const yt = await tube();
+  return readYtPlaylist(yt, id, "YouTube playlist");
 }
 
 async function youtubeName(yt: Innertube): Promise<string | undefined> {

@@ -1,6 +1,8 @@
 import Hls from "hls.js";
 import { useEffect, useRef, useState, type PointerEvent } from "react";
-import type { SponsorAction, SponsorSegment, VideoDetails } from "../shared/types";
+import type { Chapter, SponsorAction, SponsorSegment, VideoDetails } from "../shared/types";
+import { currentChapter } from "../shared/chapters";
+import { embedSrcAt } from "../shared/embed";
 import { formatDuration } from "../shared/time";
 import { api } from "./api";
 import { SPONSOR_CATEGORIES } from "./library";
@@ -16,6 +18,10 @@ export function Player({
   theater,
   onTheater,
   onProgress,
+  onStreamFailed,
+  chapters = [],
+  seekTo,
+  onClock,
   sourceUrl,
   sourceMime,
 }: {
@@ -26,6 +32,10 @@ export function Player({
   theater: boolean;
   onTheater: () => void;
   onProgress: (position: number, duration: number, completed: boolean) => void;
+  onStreamFailed?: () => void;
+  chapters?: Chapter[];
+  seekTo?: { n: number; seconds: number } | null;
+  onClock?: (seconds: number) => void;
   sourceUrl?: string;
   sourceMime?: string;
 }) {
@@ -47,6 +57,14 @@ export function Player({
   const toastTimer = useRef(0);
   const tap = useRef({ t: 0, side: "" as string });
   const usingProxy = useRef(false);
+  const reported = useRef(false);
+  const failRef = useRef(onStreamFailed);
+  failRef.current = onStreamFailed;
+  function reportStreamFailure() {
+    if (reported.current) return;
+    reported.current = true;
+    failRef.current?.();
+  }
 
   const playable = details.streams.filter((stream) => stream.hasAudio && stream.hasVideo);
   const chosen = playable[quality] || playable[0] || details.streams[0];
@@ -62,10 +80,19 @@ export function Player({
   }, [details.id, details.source]);
 
   useEffect(() => {
+    if (!seekTo) return;
+    const el = (audioOnly ? audioRef.current : videoRef.current) as HTMLMediaElement | null;
+    if (!el) return;
+    el.currentTime = seekTo.seconds;
+    el.play().catch(() => undefined);
+  }, [seekTo?.n, audioOnly]);
+
+  useEffect(() => {
     const video = videoRef.current;
     const audio = audioRef.current;
     if (!video || !audio || (!mediaUrl && !sourceUrl)) {
       setError(details.warning || "No playable stream was returned.");
+      if (!sourceUrl) reportStreamFailure();
       return;
     }
     setError("");
@@ -117,6 +144,7 @@ export function Player({
             return;
           }
           setError("The stream stopped before it could play.");
+          reportStreamFailure();
         });
       } else {
         el.src = src;
@@ -148,6 +176,7 @@ export function Player({
       const time = el.currentTime || 0;
       const length = el.duration || duration || 0;
       setCurrent(time);
+      onClock?.(time);
       setPlaying(!el.paused);
       if (length > 0 && time - lastTime.current < 2 && time >= lastTime.current) {
         const active = segments.find((segment) => time >= segment.start && time < segment.end - 0.35 && !ignored.current.has(segment.id));
@@ -186,6 +215,7 @@ export function Player({
       }
       if (!el.error) return;
       setError("Playback failed. Try another quality, or the site may be blocking this server.");
+      reportStreamFailure();
     };
     el.addEventListener("timeupdate", onTime);
     el.addEventListener("ended", onEnded);
@@ -379,6 +409,10 @@ export function Player({
                   ),
                 )}
               <b style={{ width: `${pct}%` }} />
+              {length > 0 &&
+                chapters.map((chapter) => (
+                  <i key={chapter.start} className="chapter-mark" style={{ left: `${(chapter.start / length) * 100}%` }} title={chapter.title} />
+                ))}
             </div>
             <input
               aria-label="Seek"
@@ -420,6 +454,7 @@ export function Player({
           </button>
         </div>
       </div>
+      {chapters.length > 0 && <p className="chapter-now">{currentChapter(chapters, current)?.title || chapters[0].title}</p>}
       {toast && (
         <div className="toast" role="status">
           <span>{toast.text}</span>
@@ -441,4 +476,34 @@ export function Player({
 
 function labelOf(category: string) {
   return LABELS[category] || category;
+}
+
+export function EmbedFrame({ title, src, seekTo }: { title: string; src: string; seekTo?: { n: number; seconds: number } | null }) {
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const [liveSrc, setLiveSrc] = useState(src);
+  useEffect(() => setLiveSrc(src), [src]);
+  useEffect(() => {
+    if (!seekTo) return;
+    const frame = frameRef.current;
+    if (src.includes("youtube") && frame?.contentWindow) {
+      frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "seekTo", args: [seekTo.seconds, true] }), "*");
+    }
+    const next = embedSrcAt(src, seekTo.seconds);
+    if (next) setLiveSrc(next);
+  }, [seekTo?.n, src]);
+  return (
+    <div className="player-shell">
+      <div className="player-frame">
+        <iframe
+          ref={frameRef}
+          className="embed-frame"
+          src={liveSrc}
+          title={title}
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen; web-share"
+          allowFullScreen
+          referrerPolicy="strict-origin-when-cross-origin"
+        />
+      </div>
+    </div>
+  );
 }

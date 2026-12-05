@@ -45,6 +45,21 @@ img { max-width: 100%; display: block; }
   gap: 10px;
   margin-bottom: 14px;
 }
+.topbar h1 { flex: 1; min-width: 0; }
+.topbar-actions { display: flex; gap: 8px; align-items: center; }
+.accounts-link { font-weight: 700; }
+.avatar-inline { padding: 0; background: transparent; }
+.mobile-only { display: inline-flex; }
+.filter-rows { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.embed-frame { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
+.player-tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0 4px; }
+.embed-note { margin: 0; color: var(--muted); font-size: 13px; }
+.accounts-title { margin: 0; font-size: 22px; }
+.account-cta { min-height: 44px; padding: 0 16px; font-weight: 700; }
+.account-row { display: flex; gap: 12px; align-items: flex-start; padding-top: 12px; border-top: 1px solid var(--line); }
+.account-row .badge { position: static; min-width: 36px; text-align: center; }
+.account-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+#accounts { scroll-margin-top: 12px; }
 .topbar h1 {
   font-size: 34px;
   line-height: 1.05;
@@ -68,7 +83,7 @@ img { max-width: 100%; display: block; }
   position: fixed;
   left: 0; right: 0; bottom: 0;
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
   background: rgba(18, 18, 20, 0.9);
   backdrop-filter: saturate(180%) blur(20px);
@@ -136,6 +151,8 @@ img { max-width: 100%; display: block; }
 .badge.kick { background: #53fc18; }
 .badge.peertube { background: #ffb15e; }
 .watchedtag { right: 8px; top: 8px; background: rgba(0,0,0,.72); padding: 2px 6px; border-radius: 6px; }
+.newtag { left: 8px; top: 8px; background: var(--accent); color: var(--accent-ink); padding: 2px 6px; border-radius: 6px; position: absolute; font-size: 11px; font-weight: 700; }
+.thumb:has(.livepill) .newtag { top: 32px; }
 .watchedbar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(255,255,255,.25); }
 .watchedbar b { display: block; height: 100%; background: var(--accent); }
 .meta { padding: 8px 2px 0; }
@@ -191,6 +208,17 @@ img { max-width: 100%; display: block; }
 .track { position: absolute; left: 0; right: 0; top: 9px; height: 4px; background: rgba(255,255,255,.3); border-radius: 4px; overflow: hidden; }
 .track b { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); }
 .mark { position: absolute; top: 0; bottom: 0; opacity: 0.95; }
+.chapter-mark { position: absolute; top: -2px; width: 2px; height: 8px; background: #fff; }
+.chapter-now { margin: 8px 0 0; font-weight: 650; }
+.chapter-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow: auto; }
+.chapter-list button { width: 100%; text-align: left; background: transparent; border: 0; padding: 6px 0; }
+.chapter-list button.on { color: var(--accent); }
+.stamp { color: var(--accent); background: transparent; border: 0; padding: 0; font: inherit; }
+.comments { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.import-box { min-height: 96px; resize: vertical; }
+.import-list { max-height: 280px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.import-row input { margin-right: 6px; }
+.sheet-menu { display: flex; flex-direction: column; gap: 8px; }
 .scrub input { position: absolute; inset: 0; width: 100%; opacity: 0; margin: 0; }
 .time { font-variant-numeric: tabular-nums; font-size: 12px; color: #fff; }
 .controls select { background: rgba(255,255,255,.14); border: 0; border-radius: 8px; padding: 6px; }
@@ -340,6 +368,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   .sidebar .spacer { flex: 1; }
   .tabbar { display: none; }
   .avatar-fab { display: none; }
+  .mobile-only { display: none; }
   .sheet-backdrop { align-items: center; }
   .sheet { border-radius: 20px; margin-bottom: 24px; }
   .main { padding: calc(22px + env(safe-area-inset-top)) 28px 40px; }

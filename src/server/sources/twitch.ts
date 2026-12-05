@@ -146,7 +146,14 @@ export const twitch: SourceModule = {
     if (id.startsWith("live~")) {
       const login = id.slice(5);
       const info = await this.channel(login);
-      const play = await playback(login, null);
+      let play: { url: string; proxy: string | undefined } | null = null;
+      let blocked = false;
+      try {
+        play = await playback(login, null);
+      } catch (error) {
+        blocked = true;
+        if (!(error instanceof SourceError)) throw error;
+      }
       const item = info.live;
       return {
         source: "twitch",
@@ -159,10 +166,14 @@ export const twitch: SourceModule = {
         channel: info.channel,
         description: info.description,
         streams: [],
-        hlsUrl: play.url,
-        hlsProxyUrl: play.proxy,
+        hlsUrl: play?.url,
+        hlsProxyUrl: play?.proxy,
         related: (await this.channelVideos(login)).items.slice(0, 8),
-        warning: "Twitch inserts some ads into the live stream itself. Harbor plays the HLS playlist directly instead of the Twitch embed, and a preroll can still be stitched in.",
+        embed: { provider: "twitch", kind: "live", id: login },
+        playbackBlocked: blocked || !play?.url || undefined,
+        warning: blocked
+          ? "Twitch is blocking this server. Harbor opened Twitch's player on your device instead."
+          : "Twitch inserts some ads into the live stream itself. Harbor plays the HLS playlist directly instead of the Twitch embed, and a preroll can still be stitched in.",
       } satisfies VideoDetails;
     }
     const data = await gql<{ video?: GqlVideo & { owner?: { login?: string; displayName?: string } } }>(
@@ -170,15 +181,25 @@ export const twitch: SourceModule = {
       { id },
     );
     if (!data.video?.id) throw new SourceError("Twitch video not found", "notfound");
-    const play = await playback(null, data.video.id);
+    let play: { url: string; proxy: string | undefined } | null = null;
+    let blocked = false;
+    try {
+      play = await playback(null, data.video.id);
+    } catch (error) {
+      blocked = true;
+      if (!(error instanceof SourceError)) throw error;
+    }
     const item = vodItem(data.video)!;
     return {
       ...item,
       description: "",
       streams: [],
-      hlsUrl: play.url,
-      hlsProxyUrl: play.proxy,
+      hlsUrl: play?.url,
+      hlsProxyUrl: play?.proxy,
       related: [],
+      embed: { provider: "twitch", kind: "vod", id: data.video.id },
+      playbackBlocked: blocked || !play?.url || undefined,
+      warning: blocked ? "Twitch is blocking this server. Harbor opened Twitch's player on your device instead." : undefined,
     } satisfies VideoDetails;
   },
   async channel(id) {
@@ -268,6 +289,28 @@ export const twitch: SourceModule = {
         body: new URLSearchParams({ client_id: saved.client_id, token: saved.access_token }),
       }).catch(() => undefined);
     }
+  },
+  async accountFollows(ctx) {
+    const token = await freshTwitch(ctx);
+    if (!token) return [];
+    const user = await helix<{ data: { id: string }[] }>("https://api.twitch.tv/helix/users", token);
+    const userId = user.data?.[0]?.id;
+    if (!userId) return [];
+    const found: { source: "twitch"; id: string; name: string; handle: string }[] = [];
+    let cursor = "";
+    for (let page = 0; page < 4 && found.length < 200; page++) {
+      const followed = await helix<{ data: { broadcaster_login: string; broadcaster_name: string }[]; pagination?: { cursor?: string } }>(
+        `https://api.twitch.tv/helix/channels/followed?user_id=${userId}&first=100${cursor ? `&after=${encodeURIComponent(cursor)}` : ""}`,
+        token,
+      );
+      for (const row of followed.data || []) {
+        if (!row.broadcaster_login) continue;
+        found.push({ source: "twitch", id: row.broadcaster_login, name: row.broadcaster_name || row.broadcaster_login, handle: row.broadcaster_login });
+      }
+      cursor = followed.pagination?.cursor || "";
+      if (!cursor) break;
+    }
+    return found;
   },
   async accountSubscriptions(ctx) {
     const token = await freshTwitch(ctx);

@@ -1,4 +1,4 @@
-import type { ChannelRef, HistoryEntry, LibraryBackup, PlatformId, UserSettings, VideoItem } from "../shared/types";
+import type { ChannelRef, HarborPlaylist, HistoryEntry, LibraryBackup, PlatformId, PlaylistVideo, UserSettings, VideoItem } from "../shared/types";
 import { PLATFORMS } from "../shared/types";
 
 export const SPONSOR_CATEGORIES: { id: string; label: string; color: string; hint: string }[] = [
@@ -36,6 +36,8 @@ export function defaultSettings(): UserSettings {
     },
     skipSeconds: 10,
     hideWatched: false,
+    hideShorts: false,
+    hideLive: false,
   };
 }
 
@@ -131,6 +133,31 @@ export function saveLater(profileId: string, items: HistoryEntry[]) {
   localStorage.setItem(key(profileId, "later"), JSON.stringify(items.slice(0, 200)));
 }
 
+export function loadPlaylists(profileId: string): HarborPlaylist[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key(profileId, "playlists")) || "[]") as HarborPlaylist[];
+    return Array.isArray(parsed) ? parsed.filter((list) => list && list.id && list.name && Array.isArray(list.items)) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function savePlaylists(profileId: string, lists: HarborPlaylist[]) {
+  localStorage.setItem(key(profileId, "playlists"), JSON.stringify(lists.slice(0, 80)));
+}
+
+export function videoToPlaylist(video: VideoItem): PlaylistVideo {
+  return {
+    source: video.source,
+    id: video.id,
+    title: video.title,
+    thumbnail: video.thumbnail,
+    channelName: video.channel.name,
+    channelId: video.channel.id,
+    durationSec: video.durationSec,
+  };
+}
+
 export function entryFromVideo(video: VideoItem, positionSec = 0, completed = false): HistoryEntry {
   return {
     source: video.source,
@@ -172,6 +199,7 @@ export function backupOf(profileId: string): LibraryBackup {
     history: loadHistory(profileId),
     watchLater: loadLater(profileId),
     settings: loadSettings(profileId),
+    playlists: loadPlaylists(profileId),
   };
 }
 
@@ -195,6 +223,24 @@ export function mergeBackup(profileId: string, backup: LibraryBackup) {
     if (!laterSeen.has(`${item.source}:${item.id}`)) later.push(item);
   }
   saveLater(profileId, later);
+  const lists = loadPlaylists(profileId);
+  for (const incoming of backup.playlists || []) {
+    if (!incoming?.name || !Array.isArray(incoming.items)) continue;
+    const match = lists.find((list) => list.id === incoming.id) || lists.find((list) => list.name.toLowerCase() === incoming.name.toLowerCase());
+    if (!match) {
+      lists.push({ id: incoming.id || crypto.randomUUID().replace(/-/g, "").slice(0, 12), name: incoming.name, items: incoming.items.slice(0, 400), updatedAt: incoming.updatedAt || new Date().toISOString() });
+      continue;
+    }
+    const seen = new Set(match.items.map((item) => `${item.source}:${item.id}`));
+    for (const item of incoming.items) {
+      const key = `${item.source}:${item.id}`;
+      if (!item.id || seen.has(key)) continue;
+      seen.add(key);
+      match.items.push(item);
+    }
+    match.updatedAt = new Date().toISOString();
+  }
+  savePlaylists(profileId, lists);
   if (backup.settings) saveSettings(profileId, { ...defaultSettings(), ...backup.settings, platforms: { ...defaultSettings().platforms, ...backup.settings.platforms }, sponsor: { ...defaultSettings().sponsor, ...backup.settings.sponsor } });
 }
 

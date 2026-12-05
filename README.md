@@ -63,13 +63,38 @@ On each device, each person has their own follows, watch history, watch later li
 
 Signed-in accounts are stored only for that device and that person, encrypted, and are not included in the export. You can keep two YouTube accounts, two Twitch accounts, and so on. Only the one marked "in use" supplies that site's subscriptions and receives watch pings. The others stay signed in.
 
+## Notifications
+
+Subscribe on a channel works without signing in. The bell on that channel asks Harbor to tell you about a new upload or a live stream.
+
+On iPhone, add Harbor to the Home Screen first. Notifications need iOS 16.4 or later, and iOS only shows the permission prompt after you tap **Turn on notifications** in Settings.
+
+Delivery does not use Render's disk. Render's free web service sleeps, and its disk is wiped on restart. A GitHub Actions workflow in this repo runs every 30 minutes, reads an encrypted list of devices, checks the public feeds, and sends Web Push. The list lives on the `notify-data` branch as `subscriptions.enc`.
+
+Set these on the Render service and as GitHub Actions secrets (except the repository name, which is only on Render):
+
+| Name | Where | What |
+| --- | --- | --- |
+| `VAPID_PUBLIC_KEY` | Render and GitHub | Public Web Push key |
+| `VAPID_PRIVATE_KEY` | Render and GitHub | Private Web Push key |
+| `VAPID_SUBJECT` | Render and GitHub | `mailto:you@example.com` or `https://harbor-0v8r.onrender.com` |
+| `NOTIFY_STORE_KEY` | Render and GitHub | Long random string that encrypts the device list |
+| `GITHUB_STORE_TOKEN` | Render only | Fine-grained personal access token with Contents read and write on this repo |
+| `GITHUB_REPOSITORY` | Render only | `Mattiscool1234/Harbor` |
+
+Generate the VAPID pair with `npx web-push generate-vapid-keys`. Generate `NOTIFY_STORE_KEY` with `openssl rand -base64 32`. The GitHub Action uses the workflow's own `GITHUB_TOKEN` to update `notify-data`, so it does not need `GITHUB_STORE_TOKEN`.
+
+Until those values are set, follows, bells, and in-app New badges still work on the device. Push delivery starts after the next save from the app.
+
 ## Limits
 
 YouTube often refuses stream links to datacenter addresses. Harbor then asks a public Piped server for a direct file. That file can be low resolution. Signing in with the device code can help, and Google may still challenge a login that comes from a server address. Refresh tokens usually last until you revoke them. Access tokens last about an hour and are refreshed while you use Harbor.
 
-Rumble sits behind Cloudflare. Many servers, including this kind of host, cannot search or play it. A home computer sometimes can. There is no official Rumble login for other apps, so Harbor does not ask for a Rumble password.
+Rumble sits behind Cloudflare. Many servers, including this kind of host, cannot search or play the file directly. Harbor then opens Rumble's own player on your device. There is no official Rumble login for other apps, so Harbor does not ask for a Rumble password.
 
-Twitch and Kick live video is their HLS playlist, not the embed. Both sites can still stitch ads into that playlist. Twitch's official API can read follows when you connect an application, but it cannot write Twitch's own watch history. Kick's official API can identify you, and it does not offer follows, watch history, or a playback link. Playback uses Kick's public channel API.
+YouTube and Twitch can block a datacenter the same way. The watch page falls back to the site's player, and you can switch back with Try direct. The choice is remembered on the device for each site.
+
+Twitch and Kick live video prefers their HLS playlist. Both sites can still stitch ads into that playlist. When the playlist fails, Harbor opens their player instead. Twitch's official API can read follows when you connect an application, but it cannot write Twitch's own watch history. Kick's official API can identify you, and it does not offer follows, watch history, or a playback link. Playback uses Kick's public channel API.
 
 PeerTube has no single family login. Subscriptions for it stay on the device.
 

@@ -133,20 +133,49 @@ export const kick: SourceModule = {
     }
     if (id.startsWith("live~")) {
       const slug = id.slice(5);
-      const channel = await channelBySlug(slug);
-      const playback = channel.playback_url;
-      if (!playback || playback.startsWith("?token=") || !channel.livestream && !channel.isLive) {
-        throw new SourceError("That Kick channel isn't live right now", "notfound");
+      let channel: KickChannel;
+      try {
+        channel = await channelBySlug(slug);
+      } catch (error) {
+        if (error instanceof SourceError && error.code === "blocked") {
+          return {
+            source: "kick",
+            id,
+            title: slug,
+            live: true,
+            channel: { source: "kick", id: slug, name: slug },
+            streams: [],
+            related: [],
+            embed: { provider: "kick", kind: "live", id: slug },
+            playbackBlocked: true,
+            warning: "Kick is blocking this server. Harbor opened Kick's player on your device instead.",
+          } satisfies VideoDetails;
+        }
+        throw error;
       }
-      const item = liveFromChannel(channel)!;
+      const playback = channel.playback_url;
+      const offline = !channel.livestream && !channel.isLive;
+      if (offline) throw new SourceError("That Kick channel isn't live right now", "notfound");
+      const blocked = !playback || playback.startsWith("?token=");
+      const item = liveFromChannel(channel) || {
+        source: "kick" as const,
+        id,
+        title: channel.user?.username || slug,
+        live: true,
+        channel: { source: "kick" as const, id: slug, name: channel.user?.username || slug, avatar: profilePic(channel.user) },
+      };
       return {
         ...item,
         description: channel.user?.bio || "",
         streams: [],
-        hlsUrl: playback,
-        hlsProxyUrl: signMedia(playback),
+        hlsUrl: blocked ? undefined : playback,
+        hlsProxyUrl: blocked || !playback ? undefined : signMedia(playback),
         related: (await this.channelVideos(slug)).items.slice(0, 8),
-        warning: "Kick can insert ads into the live playlist. Harbor plays the HLS address from Kick's public channel API, not the Kick embed.",
+        embed: { provider: "kick", kind: "live", id: slug },
+        playbackBlocked: blocked || undefined,
+        warning: blocked
+          ? "Kick is blocking this server. Harbor opened Kick's player on your device instead."
+          : "Kick can insert ads into the live playlist. Harbor plays the HLS address from Kick's public channel API, not the Kick embed.",
       } satisfies VideoDetails;
     }
     throw new SourceError("Kick didn't publish a playback file for this past broadcast. Live channels still play.", "unavailable");
@@ -208,6 +237,32 @@ export const kick: SourceModule = {
   },
   async reportWatch() {
     return "unsupported";
+  },
+  async accountFollows(ctx) {
+    const saved = ctx.load<{ access_token?: string }>();
+    if (!saved?.access_token) return [];
+    const response = await fetch("https://kick.com/api/v2/channels/followed", {
+      headers: {
+        Authorization: `Bearer ${saved.access_token}`,
+        Accept: "application/json",
+        "User-Agent": "Mozilla/5.0",
+      },
+      signal: AbortSignal.timeout(12000),
+    }).catch(() => null);
+    if (!response?.ok) {
+      throw new SourceError("Kick doesn't share the channels you follow with other apps. Paste kick.com links instead.", "unavailable");
+    }
+    const data = (await response.json()) as { channels?: { slug?: string; user?: { username?: string } }[]; data?: { slug?: string; username?: string }[] };
+    const rows = data.channels || data.data || [];
+    return rows
+      .map((row) => {
+        const slug = row.slug || "";
+        if (!slug) return null;
+        const name = ("user" in row ? row.user?.username : undefined) || ("username" in row ? row.username : undefined) || slug;
+        return { source: "kick" as const, id: slug, name, handle: slug };
+      })
+      .filter((row): row is { source: "kick"; id: string; name: string; handle: string } => Boolean(row))
+      .slice(0, 200);
   },
 };
 
