@@ -46,6 +46,7 @@ import { loginPeerTube, SignInSheet, type OAuthFlags, type SignPhase } from "./s
 import { ImportSubscriptions } from "./import-panel";
 import { freshKeys, loadPlayerChoice, loadTabFilter, markSeen, passesFeedFilters, primeSeen, savePlayerChoice, saveTabFilter, updateAppBadge, type FilterTab, type TabFilter } from "./feed";
 import { loadLiveMarks, matchLiveMark, resumeOffsetSec, saveLiveMark } from "./live-resume";
+import { clearYouTubePending, refreshAccounts, rememberYouTubeCode, replaceAccounts, useAccountStore, youtubePending } from "./account-store";
 import { EmbedFrame, Player } from "./player";
 import { enablePush, iosNeedsHomeScreen, syncPush } from "./push";
 import { askToKeep, cancelDownload, deleteDownload, downloadChoices, listDownloads, openLocal, pauseDownload, resumeDownload, saveToDevice, startDownload, storageReport, subscribeDownloads, type DownloadItem } from "./downloads";
@@ -287,6 +288,7 @@ export function App() {
 
   return (
     <LibraryContext.Provider value={library}>
+      <AccountSync />
       <div className="app">
         <Sidebar />
         <div className="main">
@@ -368,6 +370,39 @@ interface LibraryBag {
   refreshProfiles: () => void;
 }
 const LibraryContext = createContext<LibraryBag | null>(null);
+function AccountSync() {
+  const { profile } = useLibrary();
+  useEffect(() => {
+    void refreshAccounts().catch(() => undefined);
+    const refresh = () => {
+      void refreshAccounts().catch(() => undefined);
+      void resumeStoredYouTube();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "hidden") return;
+      refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", refresh);
+    window.addEventListener("pageshow", refresh);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("pageshow", refresh);
+    };
+  }, [profile.id]);
+  return null;
+}
+
+async function resumeStoredYouTube() {
+  const pending = youtubePending();
+  if (!pending) return;
+  const result = await api.pollAuth("youtube", pending.accountId, pending.deviceCode).catch(() => null);
+  if (!result) return;
+  if (result.done || result.expired) clearYouTubePending();
+  if (result.done) await refreshAccounts().catch(() => undefined);
+}
+
 function useLibrary() {
   const value = useContext(LibraryContext);
   if (!value) throw new Error("Library missing");
@@ -640,6 +675,7 @@ function Home() {
   const [searchItems, setSearchItems] = useState<VideoItem[]>([]);
   const [searchWarnings, setSearchWarnings] = useState<string[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
+  const searchTicket = useRef(0);
   const [filter, setFilter] = useTabFilter("home");
   const [seenTick, setSeenTick] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -676,14 +712,19 @@ function Home() {
       setSearchLoading(false);
       return;
     }
+    const ticket = ++searchTicket.current;
     setSearchLoading(true);
+    const query = q.trim();
+    const selected = filter.platforms.length ? filter.platforms : enabledPlatforms(settings);
     const handle = window.setTimeout(() => {
-      const selected = filter.platforms.length ? filter.platforms : enabledPlatforms(settings);
-      api.search(q.trim(), selected).then((data) => {
+      api.search(query, selected).then((data) => {
+        if (ticket !== searchTicket.current) return;
         setSearchItems(data.items);
         setSearchWarnings(data.warnings || []);
-      }).catch(() => undefined).finally(() => setSearchLoading(false));
-    }, 250);
+      }).catch(() => undefined).finally(() => {
+        if (ticket === searchTicket.current) setSearchLoading(false);
+      });
+    }, 300);
     return () => window.clearTimeout(handle);
   }, [q, searching, filter.platforms, platforms]);
   const sourceItems = searching ? searchItems : items;
@@ -696,7 +737,14 @@ function Home() {
   return (
     <>
       <Header title="Home" />
-      <PullRefresh onRefresh={searching ? () => api.search(q.trim(), filter.platforms.length ? filter.platforms : enabledPlatforms(settings)).then((data) => { setSearchItems(data.items); setSearchWarnings(data.warnings || []); }) : reloadFeed} />
+      <PullRefresh onRefresh={searching ? () => {
+        const ticket = ++searchTicket.current;
+        return api.search(q.trim(), filter.platforms.length ? filter.platforms : enabledPlatforms(settings)).then((data) => {
+          if (ticket !== searchTicket.current) return;
+          setSearchItems(data.items);
+          setSearchWarnings(data.warnings || []);
+        });
+      } : reloadFeed} />
       <form className="search-wrap" onSubmit={(event) => event.preventDefault()}>
         <span className="glyph-search"><Glyph name="search" /></span>
         <input
@@ -1498,14 +1546,24 @@ function SubscriptionsPanel() {
     let stop = false;
     const poll = async () => {
       if (stop) return;
-      const result = await api.pollAuth(signInFor, pendingAccount).catch(() => null);
-      if (stop || !result?.done) return;
+      const pendingCode = youtubePending()?.deviceCode;
+      const result = await api.pollAuth(signInFor, pendingAccount, signInFor === "youtube" ? pendingCode : undefined).catch(() => null);
+      if (stop || !result) return;
+      if (result.expired) {
+        stop = true;
+        clearYouTubePending();
+        setAuth(null);
+        setPhase("error");
+        setAuthMessage(result.message);
+        return;
+      }
+      if (!result.done) return;
       stop = true;
+      clearYouTubePending();
       setAuth(null);
+      await refreshAccounts().catch(() => undefined);
       setPhase("success");
       setAuthMessage(result.message);
-      const data = await api.accounts().catch(() => null);
-      if (data) setAccounts(data.accounts);
     };
     void poll();
     const onResume = () => { if (document.visibilityState !== "hidden") void poll(); };
@@ -1541,6 +1599,7 @@ function SubscriptionsPanel() {
       const started = await api.startAuth(site, accountId, method);
       setPendingAccount(started.accountId || accountId);
       setAuth(started);
+      if (site === "youtube" && started.deviceCode) rememberYouTubeCode(started.accountId || accountId, started.deviceCode);
       if (started.mode === "redirect" && started.verificationUrl) {
         window.location.assign(started.verificationUrl);
         return;
@@ -1562,8 +1621,7 @@ function SubscriptionsPanel() {
     try {
       const session = await loginPeerTube(input);
       await api.connectPeerTube({ accountId, ...session });
-      const data = await api.accounts();
-      setAccounts(data.accounts);
+      await refreshAccounts();
       setPhase("success");
       setAuthMessage(session.name ? `Signed in as ${session.name}.` : "Signed in.");
     } catch (error) {
@@ -1776,17 +1834,26 @@ function SettingsPage() {
     let stop = false;
     const poll = async () => {
       if (stop) return;
-      const result = await api.pollAuth(platform, pendingAccount).catch(() => null);
+      const pendingCode = youtubePending()?.deviceCode;
+      const result = await api.pollAuth(platform, pendingAccount, platform === "youtube" ? pendingCode : undefined).catch(() => null);
       if (stop || !result) return;
+      if (result.expired) {
+        stop = true;
+        clearYouTubePending();
+        setAuth(null);
+        setPhase("error");
+        setAuthMessage(result.message);
+        return;
+      }
       if (result.done) {
         stop = true;
+        clearYouTubePending();
         setAuth(null);
         setPhase("success");
         setAuthMessage(result.message);
         lib.showToast(result.message);
-        const data = await api.accounts().catch(() => null);
+        const data = await refreshAccounts().catch(() => null);
         if (data) setAccounts(data.accounts);
-        else setAccounts((await loadVault(lib.profile.id).catch(() => [])) as AccountStatus[]);
         window.dispatchEvent(new Event("harbor-refresh"));
         return;
       }
@@ -1813,6 +1880,8 @@ function SettingsPage() {
       window.removeEventListener("focus", onResume);
     };
   }, [auth, platform, pendingAccount, lib.profile.id]);
+  const accountStore = useAccountStore();
+  const shownAccounts = accountStore.ready ? accountStore.accounts : accounts;
   const fileName = `harbor-${lib.profile.name.replace(/\s+/g, "-").toLowerCase()}.json`;
   function openSheet(site: PlatformId) {
     setSheet(site);
@@ -1829,9 +1898,11 @@ function SettingsPage() {
     setAuth(null);
     setAuthMessage("");
     try {
+      clearYouTubePending();
       const started = await api.startAuth(site, accountId, method);
       setPendingAccount(started.accountId || accountId);
       setAuth(started);
+      if (site === "youtube" && started.deviceCode) rememberYouTubeCode(started.accountId || accountId, started.deviceCode);
       if (started.mode === "redirect" && started.verificationUrl) {
         window.location.assign(started.verificationUrl);
         return;
@@ -1871,7 +1942,7 @@ function SettingsPage() {
     <>
       <div className="stack">
         {requested === "accounts" && <AccountsPanel
-          accounts={accounts}
+          accounts={shownAccounts}
           auth={platform === sheet ? auth : null}
           switchFor={switchFor}
           existingSubs={lib.subs}

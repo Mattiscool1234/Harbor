@@ -12,7 +12,8 @@ import { warningFrom, SourceError, fetchJSON } from "./http.js";
 import { proxyMedia, readMediaToken } from "./media.js";
 import { resolvePublicPlaylist } from "./public-playlist.js";
 import { pushConfigured, upsertPushDevice } from "./push-store.js";
-import { byDate, dedupe, interleave, sourceFor, sources } from "./sources/index.js";
+import { rankSearch } from "./search-rank.js";
+import { byDate, dedupe, sourceFor, sources } from "./sources/index.js";
 import { finishKickLogin, kickPending } from "./sources/kick.js";
 import { youtubeComments } from "./sources/youtube.js";
 import type { AccountContext } from "./sources/types.js";
@@ -257,14 +258,15 @@ app.post("/api/search", async (c) => {
   const groups = await Promise.all(
     enabled.map(async (id) => {
       try {
-        return (await sources[id].search(q)).items.slice(0, 12);
+        return { source: id, items: (await sources[id].search(q)).items.slice(0, 16) };
       } catch (error) {
         warnings.push(warningFrom(error, sources[id].label));
-        return [] as VideoItem[];
+        return { source: id, items: [] as VideoItem[] };
       }
     }),
   );
-  return c.json({ items: interleave(groups).slice(0, 60), warnings: [...new Set(warnings)].slice(0, 4) });
+  const items = rankSearch(q, groups, enabled.length === 1 ? enabled[0] : undefined);
+  return c.json({ items, warnings: [...new Set(warnings)].slice(0, 4) });
 });
 
 app.post("/api/live", async (c) => {
@@ -457,12 +459,12 @@ app.post("/api/accounts/:platform/start", async (c) => {
 
 app.post("/api/accounts/:platform/poll", async (c) => {
   const source = sourceFor(c.req.param("platform"));
-  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string; vault?: unknown };
+  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string; deviceCode?: string; vault?: unknown };
   const vault = parseVault(body.vault);
   const ctx = source && body.accountId ? accountContext(c, source.id, vault, body.accountId) : null;
   if (!source?.pollAuth || !ctx) return c.json({ done: false, message: "Pick a profile first." }, 400);
   try {
-    const result = await source.pollAuth(ctx);
+    const result = await source.pollAuth(ctx, { deviceCode: typeof body.deviceCode === "string" ? body.deviceCode : undefined });
     return c.json({ ...result, vault: vaultDelta(vault) });
   } catch (error) {
     return c.json({ done: false, message: safeMessage(error) });

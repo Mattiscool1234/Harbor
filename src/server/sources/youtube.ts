@@ -277,48 +277,76 @@ export const youtube: SourceModule = {
         message: "Google will ask you to allow Harbor, then bring you back.",
       };
     }
+    clearProfilePending(ctx);
     const yt = await Innertube.create({ retrieve_player: false, generate_session_locally: true });
-    const pending = waitForCode(yt);
+    const pendingCode = waitForCode(yt);
     const signIn = yt.session.signIn().then(() => {
       const credentials = yt.session.oauth.oauth2_tokens;
       if (!credentials) throw new Error("YouTube didn't return a session");
       return credentials;
     });
-    rememberPending(ctx, { yt, signIn });
-    const code = await pending;
+    const code = await pendingCode;
+    const client = tvClientOf(yt);
+    if (client) cachedTvClient = client;
+    rememberPending(ctx, {
+      yt,
+      signIn,
+      deviceCode: code.device_code || "",
+      status: "pending",
+    });
+    yt.session.once("auth-error", (error: Error) => {
+      const row = takePending(ctx);
+      if (!row) return;
+      const expired = /expired|redeemed|invalid_grant|invalid_request/i.test(error.message);
+      row.status = expired ? "expired" : "denied";
+      rememberPending(ctx, row);
+    });
     return {
       mode: "device" as const,
-      verificationUrl: code.verification_url || "https://www.youtube.com/activate",
+      verificationUrl: "https://www.youtube.com/activate",
       userCode: code.user_code,
+      deviceCode: code.device_code,
       message: "Waiting for you to allow the code on YouTube.",
     };
   },
-  async pollAuth(ctx) {
-    const pending = takePending(ctx);
-    if (!pending) {
-      const saved = ctx.load<{ access_token?: string; name?: string }>();
-      if (!saved?.access_token) return { done: false, message: "Start sign-in again." };
+  async pollAuth(ctx, hint) {
+    const saved = ctx.load<{ access_token?: string; name?: string }>();
+    if (saved?.access_token) {
+      clearProfilePending(ctx);
       return { done: true, name: saved.name, message: saved.name ? `Signed in as ${saved.name}.` : "Signed in to YouTube." };
+    }
+    const pending = takePending(ctx);
+    if (!pending && hint?.deviceCode) {
+      return resumeDevicePoll(ctx, hint.deviceCode);
+    }
+    if (!pending) return { done: false, expired: true, message: "That code expired. Get a new code." };
+    if (pending.status === "expired" || pending.status === "denied") {
+      clearProfilePending(ctx);
+      return { done: false, expired: true, message: "That code expired or was already used. Get a new code." };
     }
     const done = await Promise.race([
       pending.signIn.then(() => true).catch(() => false),
       new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1500)),
     ]);
     if (!done) {
-      rememberPending(ctx, pending);
+      const status = takePending(ctx)?.status;
+      if (status === "expired" || status === "denied") {
+        clearProfilePending(ctx);
+        return { done: false, expired: true, message: "That code expired or was already used. Get a new code." };
+      }
       return { done: false, message: "Waiting for you to approve the code." };
     }
     const credentials = pending.yt.session.oauth.oauth2_tokens;
     if (!credentials?.access_token) {
-      pendingAuth.delete(keyOf(ctx));
-      return { done: false, message: "YouTube didn't return a session. Start sign-in again." };
+      clearProfilePending(ctx);
+      return { done: false, expired: true, message: "YouTube didn't return a session. Get a new code." };
     }
     const name = await Promise.race([
       youtubeName(pending.yt).catch(() => undefined),
       new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 4000)),
     ]);
     ctx.save({ ...credentials, name }, { name, status: "active" });
-    pendingAuth.delete(keyOf(ctx));
+    clearProfilePending(ctx);
     return { done: true, name, message: name ? `Signed in as ${name}.` : "Signed in to YouTube." };
   },
   async logout(ctx) {
@@ -352,25 +380,17 @@ export const youtube: SourceModule = {
     const google = await googleAccess(ctx);
     if (google) return googleFollows(google);
     const yt = await signedTube(ctx);
-    const found: ChannelRef[] = [];
-    const seen = new Set<string>();
-    let feed = await yt.getChannelsFeed();
-    for (let page = 0; page < 5 && found.length < 200; page++) {
-      for (const node of feed.channels || []) {
-        const row = node as { id?: string; author?: { id?: string; name?: string; avatar_thumbnail_url?: string; best_thumbnail?: { url?: string } } };
-        const id = row.author?.id || row.id || "";
-        if (!/^UC[\w-]{20,}$/.test(id) || seen.has(id)) continue;
-        seen.add(id);
-        found.push({
-          source: "youtube",
-          id,
-          name: row.author?.name || id,
-          avatar: row.author?.avatar_thumbnail_url || row.author?.best_thumbnail?.url,
-        });
+    let failed = 0;
+    let found: ChannelRef[] = [];
+    for (const browseId of ["FEchannels", "FEsubscriptions"] as const) {
+      try {
+        found = await collectChannels(yt, browseId);
+        if (found.length) return found;
+      } catch {
+        failed += 1;
       }
-      if (!feed.has_continuation) break;
-      feed = await feed.getContinuation();
     }
+    if (failed === 2) throw new SourceError("YouTube didn't return your subscriptions. Try again.", "unavailable");
     return found;
   },
   async accountPlaylists(ctx) {
@@ -419,8 +439,14 @@ export const youtube: SourceModule = {
   },
 };
 
-type PendingAuth = { yt: Innertube; signIn: Promise<unknown> };
+type PendingAuth = {
+  yt: Innertube;
+  signIn: Promise<unknown>;
+  deviceCode: string;
+  status: "pending" | "expired" | "denied";
+};
 const pendingAuth = new Map<string, PendingAuth>();
+let cachedTvClient: { client_id: string; client_secret: string } | null = null;
 const keyOf = (ctx: { deviceHash: string; profileId: string; accountId: string }) => `${ctx.deviceHash}:${ctx.profileId}:${ctx.accountId}:youtube`;
 function rememberPending(ctx: { deviceHash: string; profileId: string; accountId: string }, value: PendingAuth) {
   pendingAuth.set(keyOf(ctx), value);
@@ -428,11 +454,65 @@ function rememberPending(ctx: { deviceHash: string; profileId: string; accountId
 function takePending(ctx: { deviceHash: string; profileId: string; accountId: string }) {
   return pendingAuth.get(keyOf(ctx));
 }
+function clearProfilePending(ctx: { deviceHash: string; profileId: string }) {
+  const prefix = `${ctx.deviceHash}:${ctx.profileId}:`;
+  for (const key of pendingAuth.keys()) {
+    if (key.startsWith(prefix)) pendingAuth.delete(key);
+  }
+}
+function tvClientOf(yt: Innertube) {
+  const client = (yt.session.oauth as { client_id?: { client_id?: string; client_secret?: string } }).client_id;
+  if (!client?.client_id || !client.client_secret) return null;
+  return { client_id: client.client_id, client_secret: client.client_secret };
+}
 
-function waitForCode(yt: Innertube): Promise<{ verification_url?: string; user_code?: string }> {
+export function devicePollOutcome(body: { error?: string; access_token?: string }) {
+  if (body.access_token) return "ok" as const;
+  switch (body.error) {
+    case "authorization_pending":
+      return "pending" as const;
+    case "slow_down":
+      return "slow" as const;
+    case "expired_token":
+    case "invalid_grant":
+      return "expired" as const;
+    case "access_denied":
+      return "denied" as const;
+    default:
+      return body.error ? "error" as const : "error" as const;
+  }
+}
+
+async function resumeDevicePoll(ctx: { load<T>(): T | null; save(data: unknown, meta: { name?: string; status?: "active" | "expired" }): void }, deviceCode: string) {
+  if (!cachedTvClient) return { done: false, expired: true, message: "That code expired. Get a new code." };
+  const response = await fetch("https://www.youtube.com/o/oauth2/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_id: cachedTvClient.client_id,
+      client_secret: cachedTvClient.client_secret,
+      code: deviceCode,
+      grant_type: "http://oauth.net/grant_type/device/1.0",
+    }),
+  });
+  const body = (await response.json().catch(() => ({}))) as { error?: string; access_token?: string; refresh_token?: string; expires_in?: number };
+  const outcome = devicePollOutcome(body);
+  if (outcome === "pending" || outcome === "slow") return { done: false, message: "Waiting for you to approve the code." };
+  if (outcome !== "ok" || !body.access_token) return { done: false, expired: true, message: "That code expired or was already used. Get a new code." };
+  const credentials = {
+    access_token: body.access_token,
+    refresh_token: body.refresh_token,
+    expiry_date: new Date(Date.now() + (body.expires_in || 3600) * 1000).toISOString(),
+    client: cachedTvClient,
+  };
+  ctx.save(credentials, { status: "active" });
+  return { done: true, message: "Signed in to YouTube." };
+}
+
+function waitForCode(yt: Innertube): Promise<{ verification_url?: string; user_code?: string; device_code?: string }> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new SourceError("YouTube didn't offer a sign-in code")), 20000);
-    yt.session.once("auth-pending", (data: { verification_url?: string; user_code?: string }) => {
+    yt.session.once("auth-pending", (data: { verification_url?: string; user_code?: string; device_code?: string }) => {
       clearTimeout(timer);
       resolve(data);
     });
@@ -567,10 +647,48 @@ async function googlePlaylists(token: string): Promise<{ name: string; items: Pl
   return out;
 }
 
+export function youtubeFollowError(error: unknown) {
+  const message = error instanceof Error ? error.message : "";
+  if (/youtubei\/v1|status code 400|browse/i.test(message)) return "YouTube didn't return your subscriptions. Try again.";
+  return "Couldn't import YouTube subscriptions. Try again.";
+}
+
+async function collectChannels(yt: Innertube, browseId: "FEchannels" | "FEsubscriptions") {
+  const feed = browseId === "FEchannels" ? await yt.getChannelsFeed() : await yt.getSubscriptionsFeed();
+  const found: ChannelRef[] = [];
+  const seen = new Set<string>();
+  let page = feed;
+  for (let index = 0; index < 5 && found.length < 200; index++) {
+    const rows = ("channels" in page ? page.channels : []) || [];
+    for (const node of rows) {
+      const row = node as { id?: string; author?: { id?: string; name?: string; avatar_thumbnail_url?: string; best_thumbnail?: { url?: string } } };
+      const id = row.author?.id || row.id || "";
+      if (!/^UC[\w-]{20,}$/.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      found.push({
+        source: "youtube",
+        id,
+        name: row.author?.name || id,
+        avatar: row.author?.avatar_thumbnail_url || row.author?.best_thumbnail?.url,
+      });
+    }
+    if (!page.has_continuation) break;
+    page = await page.getContinuation();
+  }
+  return found;
+}
+
 async function signedTube(ctx: { load<T>(): T | null; save(data: unknown, meta: { name?: string; expiresAt?: string; status?: "active" | "expired" }): void }) {
   const credentials = ctx.load<Record<string, unknown>>();
   if (!credentials) throw new SourceError("YouTube isn't signed in on this profile", "notfound");
-  const yt = await Innertube.create({ retrieve_player: false, generate_session_locally: true });
+  // A TV device-code token is rejected with HTTP 400 if the browse call uses the website client.
+  const yt = await Innertube.create({
+    retrieve_player: false,
+    generate_session_locally: true,
+    client_type: "TVHTML5" as never,
+    device_category: "tv" as never,
+    user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+  });
   yt.session.on("update-credentials", ({ credentials: next }: { credentials: unknown }) => {
     ctx.save(next, { status: "active" });
   });

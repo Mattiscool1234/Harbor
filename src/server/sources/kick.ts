@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { AuthStart, VideoDetails, VideoItem } from "../../shared/types.js";
 import { formatDuration, formatViews } from "../../shared/time.js";
 import { SourceError, cached, curlJSON } from "../http.js";
+import { relayJSON } from "../relay.js";
 import { signMedia } from "../media.js";
 import type { AccountContext, SourceModule } from "./types.js";
 
@@ -76,8 +77,14 @@ function vodItem(video: KickVideo, channel: { slug: string; name: string; avatar
   };
 }
 
+async function kickJSON<T>(url: string): Promise<T> {
+  const relayed = await relayJSON<T>(url);
+  if (relayed) return relayed;
+  return curlJSON<T>(url);
+}
+
 async function channelBySlug(slug: string): Promise<KickChannel> {
-  return cached(`kick-channel:${slug}`, 30_000, () => curlJSON<KickChannel>(`https://kick.com/api/v2/channels/${encodeURIComponent(slug)}`));
+  return cached(`kick-channel:${slug}`, 30_000, () => kickJSON<KickChannel>(`https://kick.com/api/v2/channels/${encodeURIComponent(slug)}`));
 }
 
 export const kick: SourceModule = {
@@ -89,7 +96,7 @@ export const kick: SourceModule = {
     "When a Kick app is configured, Harbor stores the refresh token encrypted for this profile and refreshes it until Kick revokes it. Disconnecting Kick here deletes that token. Watch history on Kick itself is not something their API lets another app write.",
   async search(query) {
     const data = await cached(`kick-search:${query.toLowerCase()}`, 60_000, () =>
-      curlJSON<{ channels?: KickChannel[]; livestreams?: unknown }>(`https://kick.com/api/search?searched_word=${encodeURIComponent(query)}`),
+      kickJSON<{ channels?: KickChannel[]; livestreams?: unknown }>(`https://kick.com/api/search?searched_word=${encodeURIComponent(query)}`),
     );
     const channels = data.channels || [];
     const live = channels.map(liveFromChannel).filter((item): item is VideoItem => Boolean(item));
@@ -200,7 +207,7 @@ export const kick: SourceModule = {
   async channelVideos(slug) {
     const [channel, videos] = await Promise.all([
       channelBySlug(slug),
-      curlJSON<KickVideo[]>(`https://kick.com/api/v2/channels/${encodeURIComponent(slug)}/videos`).catch(() => [] as KickVideo[]),
+      kickJSON<KickVideo[]>(`https://kick.com/api/v2/channels/${encodeURIComponent(slug)}/videos`).catch(() => [] as KickVideo[]),
     ]);
     const info = { slug, name: channel.user?.username || slug, avatar: profilePic(channel.user) };
     const items = (Array.isArray(videos) ? videos : []).map((video) => vodItem(video, info)).filter((item): item is VideoItem => Boolean(item));

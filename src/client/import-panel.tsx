@@ -1,10 +1,16 @@
 import { useEffect, useState } from "react";
+import { useAccountStore } from "./account-store";
 import type { AccountStatus, ChannelRef, PlatformId } from "../shared/types";
 import { PLATFORM_LABEL, PLATFORMS } from "../shared/types";
 import { api } from "./api";
 import { Glyph, PlatformIcon } from "./icons";
 import { channelFromInput, channelKey, exportSubscriptions, parseSubscriptionText } from "./sub-import";
 import type { OAuthFlags } from "./sign-in";
+
+function friendlyImportNote(message: string) {
+  if (/youtubei\/v1|failed with status|status code 400/i.test(message)) return "YouTube didn't return your subscriptions. Try again.";
+  return message;
+}
 
 export function ImportSubscriptions({
   existing,
@@ -42,6 +48,9 @@ export function ImportSubscriptions({
   const [adding, setAdding] = useState<PlatformId | null>(null);
   const [draft, setDraft] = useState("");
   const [siteNote, setSiteNote] = useState<Partial<Record<PlatformId, string>>>({});
+  const store = useAccountStore();
+  const liveAccounts = store.ready ? store.accounts : accounts;
+  const liveOauth = store.ready ? store.oauth : oauth;
   const sites = platform ? [platform] : [...PLATFORMS];
 
   function show(channels: ChannelRef[], from: string, message = "") {
@@ -67,13 +76,13 @@ export function ImportSubscriptions({
       const channels = data.channels || [];
       if (!channels.length) {
         setRows([]);
-        setSiteNote((current) => ({ ...current, [site]: data.message || `No ${PLATFORM_LABEL[site]} follows came back.` }));
+        setSiteNote((current) => ({ ...current, [site]: friendlyImportNote(data.message || `No ${PLATFORM_LABEL[site]} follows came back.`) }));
         return;
       }
       show(channels, site, data.message || `${channels.length} ready to review.`);
     } catch (error) {
       setRows([]);
-      setSiteNote((current) => ({ ...current, [site]: error instanceof Error ? error.message : "Couldn't import those follows." }));
+      setSiteNote((current) => ({ ...current, [site]: friendlyImportNote(error instanceof Error ? error.message : "Couldn't import those follows.") }));
     } finally {
       setBusy(null);
     }
@@ -84,13 +93,13 @@ export function ImportSubscriptions({
   }, [autoImport?.n]);
 
   function signedIn(site: PlatformId) {
-    return accounts.some((account) => account.platform === site && account.status !== "expired");
+    return liveAccounts.some((account) => account.platform === site && account.status !== "expired");
   }
 
   function accountImport(site: PlatformId) {
     if (site === "youtube" || site === "peertube") return true;
-    if (site === "twitch") return oauth.twitch;
-    if (site === "kick") return oauth.kick;
+    if (site === "twitch") return liveOauth.twitch;
+    if (site === "kick") return liveOauth.kick;
     return false;
   }
 
@@ -215,7 +224,12 @@ export function ImportSubscriptions({
                     {previewFrom === site && preview}
                   </div>
                 )}
-                {adding !== site && siteNote[site] && <p className="import-note" role="status">{siteNote[site]}</p>}
+                {adding !== site && siteNote[site] && (
+                  <div className="import-step">
+                    <p className="signin-bad" role="status">{siteNote[site]}</p>
+                    {accountImport(site) && <button className="ghost" type="button" onClick={() => void fromAccount(site)}>Retry</button>}
+                  </div>
+                )}
                 {adding !== site && previewFrom === site && preview}
               </li>
             ))}

@@ -177,6 +177,8 @@ export interface AuthStart {
   mode: "device" | "redirect" | "unavailable";
   verificationUrl?: string;
   userCode?: string;
+  /** Sent back on poll so a restart can keep asking YouTube. Not a password. */
+  deviceCode?: string;
   message: string;
   accountId?: string;
 }
