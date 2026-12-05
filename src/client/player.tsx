@@ -6,6 +6,7 @@ import { embedSrcAt } from "../shared/embed";
 import { formatDuration } from "../shared/time";
 import { api } from "./api";
 import { SPONSOR_CATEGORIES } from "./library";
+import { absoluteOffset, behindLive, mediaTimeForOffset, seekableOf, streamStartMs } from "./live-resume";
 
 const LABELS: Record<string, string> = Object.fromEntries(SPONSOR_CATEGORIES.map((item) => [item.id, item.label]));
 const COLORS: Record<string, string> = Object.fromEntries(SPONSOR_CATEGORIES.map((item) => [item.id, item.color]));
@@ -22,6 +23,8 @@ export function Player({
   chapters = [],
   seekTo,
   onClock,
+  onLiveOffset,
+  liveOffset = 0,
   sourceUrl,
   sourceMime,
 }: {
@@ -36,6 +39,10 @@ export function Player({
   chapters?: Chapter[];
   seekTo?: { n: number; seconds: number } | null;
   onClock?: (seconds: number) => void;
+  /** Broadcast offset, measured from streamStartedAt, while this is still live. */
+  onLiveOffset?: (offsetSec: number) => void;
+  /** Saved broadcast offset to restore when this live video is opened again. */
+  liveOffset?: number;
   sourceUrl?: string;
   sourceMime?: string;
 }) {
@@ -58,6 +65,10 @@ export function Player({
   const tap = useRef({ t: 0, side: "" as string });
   const usingProxy = useRef(false);
   const reported = useRef(false);
+  const liveHold = useRef<{ currentTime: number; at: number; offsetSec: number } | null>(null);
+  const liveOffsetRef = useRef(liveOffset);
+  liveOffsetRef.current = liveOffset;
+  const [behind, setBehind] = useState(0);
   const failRef = useRef(onStreamFailed);
   failRef.current = onStreamFailed;
   function reportStreamFailure() {
@@ -133,7 +144,7 @@ export function Player({
       audio!.removeAttribute("src");
       const el = audioOnly ? audio! : video!;
       if (viaHls && !safariNative && Hls.isSupported()) {
-        hls = new Hls({ enableWorker: true });
+        hls = new Hls({ enableWorker: true, startPosition: details.live ? -1 : 0, liveDurationInfinity: Boolean(details.live) });
         hls.loadSource(src);
         hls.attachMedia(el);
         hls.on(Hls.Events.ERROR, (_event, data) => {
@@ -154,9 +165,19 @@ export function Player({
     attach(url, isHls);
     const el = target();
     const onMeta = () => {
-      const length = el.duration || details.durationSec || 0;
+      const length = Number.isFinite(el.duration) ? el.duration : details.durationSec || 0;
       setDuration(length);
-      if (startAt > 5 && startAt < length - 8) el.currentTime = startAt;
+      if (details.live) {
+        const started = streamStartMs(details);
+        if (started && liveOffsetRef.current > 8) {
+          const place = mediaTimeForOffset(liveOffsetRef.current, started, Date.now(), seekableOf(el), el.duration);
+          el.currentTime = place.time;
+          if (place.clamped) setError("");
+          if (place.clamped) setBehind(Math.max(0, seekableOf(el).end - place.time));
+        }
+        return;
+      }
+      if (startAt > 5 && length > startAt + 8) el.currentTime = startAt;
     };
     el.addEventListener("loadedmetadata", onMeta);
     return () => {
@@ -165,7 +186,44 @@ export function Player({
     };
     // restart only when the chosen file or audio mode changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [details.id, quality, audioOnly, mediaUrl, hlsDirect, sourceUrl, sourceMime]);
+  }, [details.id, quality, audioOnly, mediaUrl, hlsDirect, sourceUrl, sourceMime, details.live]);
+
+  useEffect(() => {
+    if (!details.live) return;
+    const el = (audioOnly ? audioRef.current : videoRef.current) as HTMLMediaElement | null;
+    if (!el) return;
+    const started = streamStartMs(details);
+    const capture = () => {
+      if (!started) return;
+      const behind = behindLive(el);
+      liveHold.current = { currentTime: el.currentTime, at: Date.now(), offsetSec: absoluteOffset(started, Date.now(), behind) };
+    };
+    const restore = () => {
+      const hold = liveHold.current;
+      if (!hold || !started) return;
+      const restarted = el.currentTime < 1 && hold.currentTime > 2;
+      if (!restarted && Math.abs(el.currentTime - hold.currentTime) < 1.5) return;
+      const place = mediaTimeForOffset(hold.offsetSec, started, Date.now(), seekableOf(el), el.duration);
+      el.currentTime = place.time;
+      if (place.clamped) {
+        setToast({ text: "That part of the live stream has scrolled off. Playing from the earliest point still available.", undo: () => undefined });
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === "hidden") capture();
+      else restore();
+    };
+    el.addEventListener("pause", capture);
+    el.addEventListener("play", restore);
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pageshow", restore);
+    return () => {
+      el.removeEventListener("pause", capture);
+      el.removeEventListener("play", restore);
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pageshow", restore);
+    };
+  }, [details.live, details.streamStartedAt, details.publishedAt, audioOnly, details.id]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -178,6 +236,12 @@ export function Player({
       setCurrent(time);
       onClock?.(time);
       setPlaying(!el.paused);
+      if (details.live) {
+        const gap = behindLive(el);
+        setBehind(gap);
+        const started = streamStartMs(details);
+        if (started && Math.floor(time) % 5 === 0) onLiveOffset?.(absoluteOffset(started, Date.now(), gap));
+      }
       if (length > 0 && time - lastTime.current < 2 && time >= lastTime.current) {
         const active = segments.find((segment) => time >= segment.start && time < segment.end - 0.35 && !ignored.current.has(segment.id));
         const mode = active ? sponsorModes[active.category] || "off" : "off";
@@ -227,7 +291,7 @@ export function Player({
       el.removeEventListener("ended", onEnded);
       el.removeEventListener("error", onError);
     };
-  }, [audioOnly, segments, sponsorModes, duration, chosen, details.id, onProgress]);
+  }, [audioOnly, segments, sponsorModes, duration, chosen, details.id, details.live, details.streamStartedAt, details.publishedAt, onProgress, onLiveOffset]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -429,8 +493,25 @@ export function Player({
             />
           </div>
           <span className="time">
-            {formatDuration(current) || "0:00"} / {formatDuration(length) || "0:00"}
+            {details.live ? (behind > 12 ? `${Math.round(behind)}s behind` : "Live") : `${formatDuration(current) || "0:00"} / ${formatDuration(length) || "0:00"}`}
           </span>
+          {details.live && behind > 12 && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                const el = activeEl();
+                if (!el) return;
+                const { end } = seekableOf(el);
+                el.currentTime = Math.max(0, end - 1);
+                liveHold.current = null;
+                setBehind(0);
+                el.play().catch(() => undefined);
+              }}
+            >
+              Go live
+            </button>
+          )}
           {playable.length > 1 && (
             <select aria-label="Quality" value={quality} onChange={(event) => setQuality(Number(event.target.value))}>
               {playable.map((stream, index) => (
@@ -478,10 +559,24 @@ function labelOf(category: string) {
   return LABELS[category] || category;
 }
 
-export function EmbedFrame({ title, src, seekTo }: { title: string; src: string; seekTo?: { n: number; seconds: number } | null }) {
+export function EmbedFrame({ title, src, seekTo, onTime }: { title: string; src: string; seekTo?: { n: number; seconds: number } | null; onTime?: (seconds: number) => void }) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const [liveSrc, setLiveSrc] = useState(src);
+  const timeRef = useRef(onTime);
+  timeRef.current = onTime;
   useEffect(() => setLiveSrc(src), [src]);
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      let data = event.data as { info?: { currentTime?: number }; event?: string };
+      if (typeof event.data === "string") {
+        try { data = JSON.parse(event.data); } catch { return; }
+      }
+      const time = data?.info?.currentTime;
+      if (typeof time === "number" && time > 0) timeRef.current?.(time);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
   useEffect(() => {
     if (!seekTo) return;
     const frame = frameRef.current;
@@ -502,6 +597,9 @@ export function EmbedFrame({ title, src, seekTo }: { title: string; src: string;
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen; web-share"
           allowFullScreen
           referrerPolicy="strict-origin-when-cross-origin"
+          onLoad={() => {
+            frameRef.current?.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: 1 }), "*");
+          }}
         />
       </div>
     </div>

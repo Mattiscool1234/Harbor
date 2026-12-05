@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { AuthStart, PlatformId } from "../shared/types";
+import type { AuthStart, ChannelRef, PlatformId } from "../shared/types";
 import { PLATFORM_LABEL } from "../shared/types";
 import { peerTubeOrigin } from "../shared/peertube-origin";
+import { channelFromInput } from "./sub-import";
 import { PlatformIcon } from "./icons";
 
 export interface OAuthFlags {
@@ -75,7 +76,9 @@ export function SignInSheet({
   onDevice,
   onOAuth,
   onPeerTube,
-  onImport,
+  onFollow,
+  onNotify,
+  onSignOut,
 }: {
   platform: PlatformId;
   oauth: OAuthFlags;
@@ -87,7 +90,9 @@ export function SignInSheet({
   onDevice: () => void;
   onOAuth: () => void;
   onPeerTube: (input: PeerTubeConnectInput) => Promise<void>;
-  onImport: () => void;
+  onFollow: (channel: ChannelRef) => void;
+  onNotify: () => void;
+  onSignOut?: () => void;
 }) {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
@@ -136,9 +141,9 @@ export function SignInSheet({
           <button className="text-btn" type="button" onClick={onClose}>Close</button>
         </div>
         {platform === "youtube" && <YouTubeBody oauth={oauth.google} oauthReady={oauthReady} code={code} waiting={waiting} onOAuth={onOAuth} onDevice={onDevice} />}
-        {platform === "twitch" && <TwitchBody oauth={oauth.twitch} oauthReady={oauthReady} code={code} waiting={waiting} onOAuth={onOAuth} onDevice={onDevice} onImport={onImport} />}
-        {platform === "kick" && <KickBody oauth={oauth.kick} oauthReady={oauthReady} waiting={waiting} onOAuth={onOAuth} onImport={onImport} />}
-        {platform === "rumble" && <RumbleBody onImport={onImport} />}
+        {platform === "twitch" && <TwitchBody oauth={oauth.twitch} oauthReady={oauthReady} code={code} waiting={waiting} onOAuth={onOAuth} onDevice={onDevice} onFollow={onFollow} />}
+        {platform === "kick" && <KickBody oauth={oauth.kick} waiting={waiting} onOAuth={onOAuth} onFollow={onFollow} />}
+        {platform === "rumble" && <RumbleBody onFollow={onFollow} />}
         {platform === "peertube" && phase !== "success" && (
           <form
             className="stack"
@@ -159,7 +164,7 @@ export function SignInSheet({
             <input className="field" autoCapitalize="none" autoCorrect="off" autoComplete="username" placeholder="Username" aria-label="Username" value={username} onChange={(event) => setUsername(event.target.value)} />
             <input className="field" type="password" autoComplete="current-password" placeholder="Password" aria-label="Password" value={password} onChange={(event) => setPassword(event.target.value)} />
             <button className="primary account-cta" type="submit" disabled={waiting || !detected || !username.trim() || !password}>Sign in</button>
-            <button className="ghost" type="button" onClick={onImport}>Add channels without a password</button>
+            <AddChannelForm platform="peertube" label="PeerTube" onFollow={onFollow} plain />
           </form>
         )}
         {code && (
@@ -174,13 +179,15 @@ export function SignInSheet({
           </>
         )}
         {phase === "working" && !code && <p className="subline">One moment…</p>}
-        {phase === "waiting" && code && <p className="subline">Waiting for you to allow it. You can leave this open.</p>}
+        {phase === "waiting" && code && <p className="subline">After allowing, come back to Harbor.</p>}
         {phase === "success" && <p className="signin-ok" role="status">{message || "Signed in."}</p>}
         {phase === "error" && <p className="signin-bad" role="status">{message || "Sign-in didn't finish. Nothing was saved."}</p>}
         {phase === "error" && (platform === "youtube" || platform === "twitch") && (
           <button className="ghost" type="button" onClick={onDevice}>Try again</button>
         )}
         {phase === "success" && <button className="primary account-cta" type="button" onClick={onClose}>Done</button>}
+        <button className="ios-row" type="button" onClick={onNotify}>Notifications</button>
+        {onSignOut && <button className="ios-row" type="button" onClick={onSignOut}>Sign out</button>}
       </div>
     </div>
   );
@@ -193,7 +200,8 @@ function YouTubeBody({ oauth, oauthReady, code, waiting, onOAuth, onDevice }: { 
       <ol className="signin-steps">
         <li>Copy the code.</li>
         <li>Tap Open YouTube. Safari opens, and Harbor stays here.</li>
-        <li>Paste the code and tap Allow. This screen will say you're signed in.</li>
+        <li>Paste the code and tap Allow.</li>
+        <li>After allowing, come back to Harbor.</li>
       </ol>
     );
   }
@@ -219,25 +227,22 @@ function YouTubeBody({ oauth, oauthReady, code, waiting, onOAuth, onDevice }: { 
   );
 }
 
-function TwitchBody({ oauth, oauthReady, code, waiting, onOAuth, onDevice, onImport }: { oauth: boolean; oauthReady: boolean; code: string; waiting: boolean; onOAuth: () => void; onDevice: () => void; onImport: () => void }) {
-  if (!oauthReady) return <p className="subline">One moment…</p>;
-  if (!oauth) {
+function TwitchBody({ oauth, oauthReady, code, waiting, onOAuth, onDevice, onFollow }: { oauth: boolean; oauthReady: boolean; code: string; waiting: boolean; onOAuth: () => void; onDevice: () => void; onFollow: (channel: ChannelRef) => void }) {
+  if (!oauth && oauthReady) {
     return (
       <>
-        <ol className="signin-steps">
-          <li>Twitch sign-in isn't turned on for this Harbor yet.</li>
-          <li>You can still watch, and follows you add stay on this phone.</li>
-        </ol>
-        <button className="primary account-cta" type="button" onClick={onImport}>Add Twitch channels</button>
+        <p className="subline">Twitch sign-in isn't turned on. Add a channel and it stays on this phone.</p>
+        <AddChannelForm platform="twitch" label="Twitch" onFollow={onFollow} />
       </>
     );
   }
+  if (!oauthReady) return <AddChannelForm platform="twitch" label="Twitch" onFollow={onFollow} />;
   if (code) {
     return (
       <ol className="signin-steps">
         <li>Copy the code.</li>
         <li>Tap Open Twitch and enter it while you're signed in.</li>
-        <li>Come back here. This screen waits and then says you're signed in.</li>
+        <li>After allowing, come back to Harbor.</li>
       </ol>
     );
   }
@@ -254,16 +259,12 @@ function TwitchBody({ oauth, oauthReady, code, waiting, onOAuth, onDevice, onImp
   );
 }
 
-function KickBody({ oauth, oauthReady, waiting, onOAuth, onImport }: { oauth: boolean; oauthReady: boolean; waiting: boolean; onOAuth: () => void; onImport: () => void }) {
-  if (!oauthReady) return <p className="subline">One moment…</p>;
+function KickBody({ oauth, waiting, onOAuth, onFollow }: { oauth: boolean; waiting: boolean; onOAuth: () => void; onFollow: (channel: ChannelRef) => void }) {
   if (!oauth) {
     return (
       <>
-        <ol className="signin-steps">
-          <li>Kick sign-in isn't turned on for this Harbor yet.</li>
-          <li>You can still watch, and follows you add stay on this phone.</li>
-        </ol>
-        <button className="primary account-cta" type="button" onClick={onImport}>Add Kick channels</button>
+        <p className="subline">Kick sign-in isn't turned on. Add a channel and it stays on this phone.</p>
+        <AddChannelForm platform="kick" label="Kick" onFollow={onFollow} />
       </>
     );
   }
@@ -275,21 +276,44 @@ function KickBody({ oauth, oauthReady, waiting, onOAuth, onImport }: { oauth: bo
         <li>You'll come back here. This screen will say you're signed in.</li>
       </ol>
       <button className="primary account-cta" type="button" disabled={waiting} onClick={onOAuth}>Sign in with Kick</button>
-      <p className="subline">If Kick doesn't share your follows, add the channels here instead.</p>
-      <button className="ghost" type="button" onClick={onImport}>Add Kick channels</button>
+      <AddChannelForm platform="kick" label="Kick" onFollow={onFollow} plain />
     </>
   );
 }
 
-function RumbleBody({ onImport }: { onImport: () => void }) {
+function RumbleBody({ onFollow }: { onFollow: (channel: ChannelRef) => void }) {
   return (
     <>
-      <ol className="signin-steps">
-        <li>Rumble doesn't let other apps sign in.</li>
-        <li>Harbor will not ask for your Rumble password.</li>
-        <li>Tap Subscribe on a channel, or add your channels now. They stay on this phone.</li>
-      </ol>
-      <button className="primary account-cta" type="button" onClick={onImport}>Add Rumble channels</button>
+      <p className="subline">Rumble has no sign-in for other apps. Harbor will not ask for your password.</p>
+      <AddChannelForm platform="rumble" label="Rumble" onFollow={onFollow} />
     </>
+  );
+}
+
+function AddChannelForm({ platform, label, onFollow, plain }: { platform: PlatformId; label: string; onFollow: (channel: ChannelRef) => void; plain?: boolean }) {
+  const [value, setValue] = useState("");
+  const [note, setNote] = useState("");
+  const [ok, setOk] = useState(false);
+  return (
+    <form
+      className="stack"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const channel = channelFromInput(platform, value);
+        if (!channel) {
+          setOk(false);
+          setNote("Paste a channel link or name.");
+          return;
+        }
+        onFollow(channel);
+        setOk(true);
+        setNote(`Following ${channel.name}.`);
+        setValue("");
+      }}
+    >
+      <input className="field" aria-label={`${label} channel`} placeholder="Channel link or name" autoCapitalize="none" autoCorrect="off" value={value} onChange={(event) => setValue(event.target.value)} />
+      <button className={plain ? "ios-row" : "primary account-cta"} type="submit" disabled={!value.trim()}>{plain ? `Add ${label} channel` : `Add ${label} channels`}</button>
+      {note && <p className={ok ? "signin-ok" : "signin-bad"} role="status">{note}</p>}
+    </form>
   );
 }

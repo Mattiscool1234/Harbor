@@ -170,6 +170,7 @@ export const twitch: SourceModule = {
         hlsUrl: play?.url,
         hlsProxyUrl: play?.proxy,
         related: (await this.channelVideos(login)).items.slice(0, 8),
+        streamStartedAt: item?.publishedAt,
         embed: { provider: "twitch", kind: "live", id: login },
         playbackBlocked: blocked || !play?.url || undefined,
         warning: blocked
