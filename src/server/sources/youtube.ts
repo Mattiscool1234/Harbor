@@ -4,7 +4,8 @@ import { parseChapters } from "../../shared/chapters.js";
 import { formatDuration, formatViews, parseDuration, parseRelativeDate, parseViewCount } from "../../shared/time.js";
 import { SourceError, cached, fetchJSON } from "../http.js";
 import { signMedia } from "../media.js";
-import type { SourceModule } from "./types.js";
+import { googleAuthUrl } from "../oauth-web.js";
+import type { AccountContext, SourceModule } from "./types.js";
 
 const instances = () =>
   (process.env.PIPED_INSTANCES || "https://api.piped.private.coffee")
@@ -265,7 +266,16 @@ export const youtube: SourceModule = {
     for (const item of items) item.channel = channelRef(id, title);
     return { items };
   },
-  async startAuth(ctx) {
+  async startAuth(ctx, origin, method) {
+    if (method === "oauth") {
+      const started = googleAuthUrl(origin, ctx.profileId, ctx.accountId);
+      if ("error" in started) return { mode: "unavailable" as const, message: started.error };
+      return {
+        mode: "redirect" as const,
+        verificationUrl: started.url,
+        message: "Google will ask you to allow Harbor, then bring you back.",
+      };
+    }
     const yt = await Innertube.create({ retrieve_player: false, generate_session_locally: true });
     const pending = waitForCode(yt);
     const signIn = yt.session.signIn().then(() => {
@@ -280,7 +290,7 @@ export const youtube: SourceModule = {
       mode: "device" as const,
       verificationUrl: code.verification_url || "https://www.youtube.com/activate",
       userCode: code.user_code,
-      message: "On a phone or computer where you're signed in to YouTube, open the link and enter this code. Harbor never sees your Google password.",
+      message: "Waiting for you to allow the code on YouTube.",
     };
   },
   async pollAuth(ctx) {
@@ -304,8 +314,16 @@ export const youtube: SourceModule = {
     return { done: true, name, message: name ? `Signed in as ${name}.` : "Signed in to YouTube." };
   },
   async logout(ctx) {
-    const saved = ctx.load<Record<string, unknown>>();
+    const saved = ctx.load<{ provider?: string; access_token?: string } & Record<string, unknown>>();
     ctx.clear();
+    if (saved?.provider === "google" && saved.access_token) {
+      await fetch("https://oauth2.googleapis.com/revoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: saved.access_token }),
+      }).catch(() => undefined);
+      return;
+    }
     if (!saved) return;
     try {
       const yt = await Innertube.create({ retrieve_player: false, generate_session_locally: true });
@@ -316,11 +334,15 @@ export const youtube: SourceModule = {
     }
   },
   async accountSubscriptions(ctx) {
+    const google = await googleAccess(ctx);
+    if (google) return googleSubscriptionVideos(google);
     const yt = await signedTube(ctx);
     const feed = await yt.getSubscriptionsFeed();
     return ((feed.videos || []) as unknown as Record<string, unknown>[]).map(fromInnertube).filter((item): item is VideoItem => Boolean(item)).slice(0, 40);
   },
   async accountFollows(ctx) {
+    const google = await googleAccess(ctx);
+    if (google) return googleFollows(google);
     const yt = await signedTube(ctx);
     const found: ChannelRef[] = [];
     const seen = new Set<string>();
@@ -344,6 +366,8 @@ export const youtube: SourceModule = {
     return found;
   },
   async accountPlaylists(ctx) {
+    const google = await googleAccess(ctx);
+    if (google) return googlePlaylists(google);
     const yt = await signedTube(ctx);
     const lists: { name: string; items: PlaylistVideo[] }[] = [];
     const seen = new Set<string>();
@@ -368,6 +392,8 @@ export const youtube: SourceModule = {
     return lists;
   },
   async reportWatch(ctx, videoId, positionSec) {
+    const saved = ctx.load<{ provider?: string }>();
+    if (saved?.provider === "google") return "unsupported";
     try {
       const yt = await signedTube(ctx);
       const info = await yt.getBasicInfo(videoId);
@@ -407,6 +433,130 @@ function waitForCode(yt: Innertube): Promise<{ verification_url?: string; user_c
       reject(error);
     });
   });
+}
+
+interface GoogleSession {
+  provider: "google";
+  access_token: string;
+  refresh_token?: string;
+  expires_at: number;
+  name?: string;
+}
+
+function envTrim(name: string) {
+  return (process.env[name] || "").trim();
+}
+
+async function googleAccess(ctx: AccountContext): Promise<string | null> {
+  const saved = ctx.load<GoogleSession>();
+  if (!saved || saved.provider !== "google" || !saved.access_token) return null;
+  if (saved.expires_at > Date.now() + 60_000) return saved.access_token;
+  if (!saved.refresh_token) {
+    ctx.save(saved, { name: saved.name, status: "expired" });
+    throw new SourceError("YouTube needs you to sign in again", "unavailable");
+  }
+  const response = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: envTrim("GOOGLE_CLIENT_ID"),
+      client_secret: envTrim("GOOGLE_CLIENT_SECRET"),
+      refresh_token: saved.refresh_token,
+      grant_type: "refresh_token",
+    }),
+  });
+  const data = (await response.json().catch(() => ({}))) as { access_token?: string; expires_in?: number };
+  if (!response.ok || !data.access_token) {
+    ctx.save(saved, { name: saved.name, status: "expired" });
+    throw new SourceError("YouTube needs you to sign in again", "unavailable");
+  }
+  const next = { ...saved, access_token: data.access_token, expires_at: Date.now() + (data.expires_in || 3600) * 1000 };
+  ctx.save(next, { name: saved.name, status: "active" });
+  return next.access_token;
+}
+
+async function ytData<T>(path: string, token: string): Promise<T> {
+  const response = await fetch(`https://www.googleapis.com/youtube/v3/${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(12000),
+  });
+  if (response.status === 401) throw new SourceError("YouTube needs you to sign in again", "unavailable");
+  if (!response.ok) throw new SourceError("YouTube didn't return that list", "unavailable");
+  return (await response.json()) as T;
+}
+
+async function googleFollows(token: string): Promise<ChannelRef[]> {
+  const found: ChannelRef[] = [];
+  let page = "";
+  for (let i = 0; i < 4 && found.length < 200; i++) {
+    const data = await ytData<{
+      items?: { snippet?: { title?: string; resourceId?: { channelId?: string }; thumbnails?: { default?: { url?: string } } } }[];
+      nextPageToken?: string;
+    }>(`subscriptions?part=snippet&mine=true&maxResults=50${page ? `&pageToken=${encodeURIComponent(page)}` : ""}`, token);
+    for (const item of data.items || []) {
+      const id = item.snippet?.resourceId?.channelId || "";
+      if (!id) continue;
+      found.push({ source: "youtube", id, name: item.snippet?.title || id, avatar: item.snippet?.thumbnails?.default?.url });
+    }
+    page = data.nextPageToken || "";
+    if (!page) break;
+  }
+  return found;
+}
+
+async function googleSubscriptionVideos(token: string): Promise<VideoItem[]> {
+  const follows = (await googleFollows(token)).slice(0, 6);
+  const videos: VideoItem[] = [];
+  for (const channel of follows) {
+    if (!channel.id.startsWith("UC")) continue;
+    const playlistId = `UU${channel.id.slice(2)}`;
+    try {
+      const data = await ytData<{ items?: { snippet?: { title?: string; thumbnails?: { medium?: { url?: string } }; resourceId?: { videoId?: string } } }[] }>(
+        `playlistItems?part=snippet&playlistId=${playlistId}&maxResults=3`,
+        token,
+      );
+      for (const item of data.items || []) {
+        const id = item.snippet?.resourceId?.videoId || "";
+        if (!id || item.snippet?.title === "Private video" || item.snippet?.title === "Deleted video") continue;
+        videos.push({
+          source: "youtube",
+          id,
+          title: item.snippet?.title || "Untitled",
+          thumbnail: item.snippet?.thumbnails?.medium?.url || ytThumb(id),
+          channel: channelRef(channel.id, channel.name, channel.avatar),
+        });
+      }
+    } catch {
+      /* one channel failing should not drop the rest */
+    }
+  }
+  return videos.slice(0, 24);
+}
+
+async function googlePlaylists(token: string): Promise<{ name: string; items: PlaylistVideo[] }[]> {
+  const lists = await ytData<{ items?: { id?: string; snippet?: { title?: string } }[] }>("playlists?part=snippet&mine=true&maxResults=12", token);
+  const out: { name: string; items: PlaylistVideo[] }[] = [];
+  for (const list of (lists.items || []).slice(0, 8)) {
+    if (!list.id) continue;
+    const items = await ytData<{
+      items?: { snippet?: { title?: string; thumbnails?: { medium?: { url?: string } }; videoOwnerChannelTitle?: string; videoOwnerChannelId?: string; resourceId?: { videoId?: string } } }[];
+    }>(`playlistItems?part=snippet&playlistId=${encodeURIComponent(list.id)}&maxResults=50`, token).catch(() => ({ items: [] }));
+    const videos: PlaylistVideo[] = [];
+    for (const item of items.items || []) {
+      const id = item.snippet?.resourceId?.videoId || "";
+      if (!id || item.snippet?.title === "Private video") continue;
+      videos.push({
+        source: "youtube",
+        id,
+        title: item.snippet?.title || "Untitled",
+        thumbnail: item.snippet?.thumbnails?.medium?.url,
+        channelName: item.snippet?.videoOwnerChannelTitle || "YouTube",
+        channelId: item.snippet?.videoOwnerChannelId || "",
+      });
+    }
+    if (videos.length) out.push({ name: list.snippet?.title || "Playlist", items: videos });
+  }
+  return out;
 }
 
 async function signedTube(ctx: { load<T>(): T | null; save(data: unknown, meta: { name?: string; expiresAt?: string; status?: "active" | "expired" }): void }) {

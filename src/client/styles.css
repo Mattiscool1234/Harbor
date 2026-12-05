@@ -56,15 +56,44 @@ img { max-width: 100%; display: block; }
 .topbar {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 14px;
+  gap: 12px;
+  margin-bottom: 16px;
 }
 .topbar h1 { flex: 1; min-width: 0; }
-.topbar-actions { display: flex; gap: 8px; align-items: center; }
-.accounts-link { font-weight: 700; }
+.topbar-actions { display: flex; gap: 10px; align-items: center; flex-shrink: 0; }
+.accounts-link { font-weight: 700; white-space: nowrap; }
 .avatar-inline { padding: 0; background: transparent; }
 .mobile-only { display: inline-flex; }
-.filter-rows { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.filter-rows { display: flex; flex-direction: column; gap: 12px; margin-bottom: 8px; }
+.kind-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  min-height: 40px;
+  margin: 0;
+  padding: 0 12px 0 14px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.15;
+}
+.kind-pill select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0.02;
+  cursor: pointer;
+  font-size: 16px;
+  border: 0;
+}
+.kind-pill:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 .embed-frame { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
 .player-tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0 4px; }
 .embed-note { margin: 0; color: var(--muted); font-size: 13px; }
@@ -80,6 +109,9 @@ img { max-width: 100%; display: block; }
   letter-spacing: -0.03em;
   margin: 0;
   font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .icon-btn, .text-btn, .primary, .ghost, .chip {
   border: 0;
@@ -96,7 +128,7 @@ img { max-width: 100%; display: block; }
 .brand.twitch { color: #bf94ff; }
 .brand.kick { color: #53fc18; }
 .brand.peertube { color: #f8a34a; }
-.search-wrap { position: relative; }
+.search-wrap { position: relative; margin: 0 0 12px; }
 .search-wrap .glyph-search { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
 .search-wrap .searchbox { padding-left: 36px; }
 .ptr { display: flex; align-items: center; justify-content: center; color: var(--accent); overflow: hidden; }
@@ -371,10 +403,19 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 }
 .account-pick.on { outline: 2px solid var(--accent); }
 .disclosure, .summary-row, .menu-item { width: 100%; justify-content: space-between; text-align: left; }
+.disclosure .subline { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 48%; }
 .fold { border-top: 1px solid var(--line); padding-top: 8px; }
 .fold summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
 .summary-row, .disclosure { background: var(--bg-3); border-radius: 14px; min-height: 44px; padding: 0 14px; }
 .menu-item { justify-content: flex-start; }
+.signin-sheet .primary,
+.signin-sheet .ghost,
+.signin-sheet a.primary { width: 100%; min-height: 48px; }
+.signin-steps { margin: 0; padding-left: 1.2em; }
+.signin-steps li { margin: 8px 0; line-height: 1.35; }
+.signin-code { font-size: 32px; letter-spacing: 0.12em; text-align: center; display: block; padding: 8px 0; }
+.signin-ok { color: #b6e36a; font-weight: 700; margin: 0; }
+.signin-bad { color: var(--danger); margin: 0; }
 
 @media (min-width: 760px) {
   .app { display: grid; grid-template-columns: var(--sidebar) 1fr; min-height: 100%; }

@@ -70,9 +70,9 @@ export const api = {
   channel: (source: string, id: string) =>
     request<ChannelInfo & { items: VideoItem[]; error?: string }>(`/api/channel?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`),
   segments: (videoId: string) => request<SponsorSegment[]>(`/api/sponsorblock?v=${encodeURIComponent(videoId)}`),
-  accounts: () => request<{ accounts: AccountStatus[]; platforms: PlatformAccountInfo[] }>("/api/accounts", {}, { vault: true }),
-  startAuth: (platform: string, accountId: string) =>
-    request<AuthStart>(`/api/accounts/${platform}/start`, { accountId }, { vault: true }),
+  accounts: () => request<{ accounts: AccountStatus[]; platforms: PlatformAccountInfo[]; oauth?: { google: boolean; twitch: boolean; kick: boolean } }>("/api/accounts", {}, { vault: true }),
+  startAuth: (platform: string, accountId: string, method: "oauth" | "device" = "device") =>
+    request<AuthStart>(`/api/accounts/${platform}/start`, { accountId, method }, { vault: true }),
   pollAuth: (platform: string, accountId: string) =>
     request<{ done: boolean; name?: string; message: string }>(`/api/accounts/${platform}/poll`, { accountId }, { vault: true }),
   logout: (platform: string, accountId: string) => request(`/api/accounts/${platform}/logout`, { accountId }, { vault: true }),
@@ -82,6 +82,9 @@ export const api = {
   watchPing: (platform: string, videoId: string, position: number) =>
     request(`/api/accounts/${platform}/watch`, { videoId, position }, { vault: true }),
   claimKick: (ticket: string) => request<{ vault?: VaultDelta }>("/api/accounts/kick/claim", { ticket }),
+  claimOauth: (ticket: string) => request<{ vault?: VaultDelta }>("/api/accounts/claim", { ticket }),
+  connectPeerTube: (body: { accountId: string; origin: string; clientId: string; clientSecret: string; accessToken: string; refreshToken: string; expiresIn: number; name?: string }) =>
+    request<{ name?: string }>("/api/accounts/peertube/connect", body, { vault: true }),
   syncCreate: (payload: unknown) => request<{ code: string }>("/api/sync", payload),
   syncClaim: (code: string) => request<{ payload: unknown }>("/api/sync/claim", { code }),
 };

@@ -14,13 +14,18 @@ export function FilterBar({ value, onChange }: { value: TabFilter; onChange: (ne
   const selected = value.platforms.length ? value.platforms : [...PLATFORMS];
   return (
     <div className="filter-rows">
-      <div className="chips" role="tablist" aria-label="Video type">
-        {KINDS.map((kind) => (
-          <button key={kind.id} className={`chip ${value.kind === kind.id ? "on" : ""}`} type="button" onClick={() => onChange({ ...value, kind: kind.id })}>
-            {kind.label}
-          </button>
-        ))}
-      </div>
+      <label className="kind-pill">
+        <span aria-hidden="true">Type: {KINDS.find((kind) => kind.id === value.kind)?.label || "All"} ▾</span>
+        <select
+          aria-label="Video type"
+          value={value.kind}
+          onChange={(event) => onChange({ ...value, kind: event.target.value as ContentKind })}
+        >
+          {KINDS.map((kind) => (
+            <option key={kind.id} value={kind.id}>{kind.label}</option>
+          ))}
+        </select>
+      </label>
       <div className="chips" aria-label="Platforms">
         {PLATFORMS.map((platform) => (
           <button

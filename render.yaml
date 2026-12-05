@@ -13,9 +13,17 @@ services:
         generateValue: true
       - key: NODE_VERSION
         value: "22"
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        sync: false
       - key: TWITCH_CLIENT_ID
         sync: false
       - key: TWITCH_CLIENT_SECRET
+        sync: false
+      - key: TWITCH_REDIRECT_URI
         sync: false
       - key: KICK_CLIENT_ID
         sync: false
