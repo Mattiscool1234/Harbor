@@ -17,6 +17,7 @@ import { finishKickLogin, kickPending } from "./sources/kick.js";
 import { youtubeComments } from "./sources/youtube.js";
 import type { AccountContext } from "./sources/types.js";
 import type { VaultBox, VaultDelta } from "../shared/vault.js";
+import { completeGoogle, completeTwitch, issueTicket, libraryReturn, oauthFlags, takeTicket } from "./oauth-web.js";
 import { assertEnv, gateMatches, openBox, passcodeOk, saveSync, sealBox, signGate, takeSync } from "./store.js";
 
 assertEnv();
@@ -197,6 +198,15 @@ app.post("/api/home", async (c) => {
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       if (/auth|expired|revoked|invalid_grant/i.test(message)) warnings.push("YouTube needs you to sign in again on this profile.");
+    }
+  }
+  const ptCtx = accountContext(c, "peertube", vault);
+  if (ptCtx && enabled.includes("peertube")) {
+    try {
+      const videos = await sources.peertube.accountSubscriptions?.(ptCtx);
+      if (videos?.length) groups.push(videos.map((item) => ({ ...item, followed: true })));
+    } catch {
+      /* follows are optional */
     }
   }
   const twitchCtx = accountContext(c, "twitch", vault);
@@ -424,20 +434,21 @@ app.post("/api/accounts", async (c) => {
   const profile = profileId(c);
   const body = (await c.req.json().catch(() => ({}))) as { vault?: unknown };
   const vault = parseVault(body.vault);
-  if (!secret || !profile) return c.json({ accounts: [], platforms: platformNotes() });
-  return c.json({ accounts: publicAccounts(secret, profile, vault), platforms: platformNotes(), vault: vaultDelta(vault) });
+  if (!secret || !profile) return c.json({ accounts: [], platforms: platformNotes(), oauth: oauthFlags() });
+  return c.json({ accounts: publicAccounts(secret, profile, vault), platforms: platformNotes(), oauth: oauthFlags(), vault: vaultDelta(vault) });
 });
 
 app.post("/api/accounts/:platform/start", async (c) => {
   const source = sourceFor(c.req.param("platform"));
-  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string; vault?: unknown };
+  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string; method?: string; vault?: unknown };
   const vault = parseVault(body.vault);
   const accountId = body.accountId && /^[a-zA-Z0-9_-]{8,80}$/.test(body.accountId) ? body.accountId : "";
   const ctx = source && accountId ? accountContext(c, source.id, vault, accountId) : null;
   if (!source?.startAuth || !ctx) return c.json({ error: "Pick a profile first." }, 400);
   try {
     const origin = new URL(c.req.url).origin;
-    const started = await source.startAuth(ctx, origin);
+    const method = body.method === "oauth" ? "oauth" : "device";
+    const started = await source.startAuth(ctx, origin, method);
     return c.json({ ...started, accountId, vault: vaultDelta(vault) });
   } catch (error) {
     return c.json({ mode: "unavailable", message: safeMessage(error), accountId });
@@ -555,17 +566,13 @@ app.post("/api/accounts/:platform/watch", async (c) => {
   return c.json({ result, vault: vaultDelta(vault) });
 });
 
-const kickHandoff = new Map<string, { exp: number; device: string; box: VaultBox }>();
-
-app.get("/api/accounts/kick/callback", async (c) => {
-  const state = c.req.query("state") || "";
-  const code = c.req.query("code") || "";
+function claimedBox(c: Parameters<typeof deviceSecret>[0], ticket: string) {
   const secret = deviceSecret(c);
-  const pending = kickPending(state);
-  if (!secret || !pending || !code) return c.redirect("/settings?kick=retry");
-  const { profileId: profile, accountId } = pending;
-  const vault = parseVault([]);
-  const ctx: AccountContext = {
+  return secret && ticket ? takeTicket(secret, ticket) : null;
+}
+
+function oauthContext(secret: string, profile: string, accountId: string, platform: string, vault: ReturnType<typeof parseVault>): AccountContext {
+  return {
     deviceHash: secret.slice(0, 12),
     profileId: profile,
     accountId,
@@ -575,32 +582,122 @@ app.get("/api/accounts/kick/callback", async (c) => {
     save(data, meta) {
       const named = meta.name;
       const sealed = sealBox(secret, profile, accountId, named ? { ...(data as object), name: named } : data);
-      vault.boxes.set(accountId, { id: accountId, platform: "kick", name: named, status: meta.status || "active", selected: true, box: sealed });
+      vault.boxes.set(accountId, { id: accountId, platform, name: named, status: meta.status || "active", selected: true, box: sealed });
       vault.dirty.add(accountId);
     },
     clear() {
       vault.removed.add(accountId);
     },
   };
+}
+
+app.get("/api/accounts/google/callback", async (c) => {
+  const secret = deviceSecret(c);
+  if (!secret || !unlocked(c)) return c.redirect(libraryReturn("youtube", "fail"));
   try {
-    await finishKickLogin(state, code, ctx);
-    const box = vault.boxes.get(accountId);
-    if (!box) return c.redirect("/settings?kick=retry");
-    const ticket = randomBytes(18).toString("base64url");
-    kickHandoff.set(ticket, { exp: Date.now() + 2 * 60 * 1000, device: secret, box });
-    return c.redirect(`/settings?kick=${encodeURIComponent(ticket)}`);
+    const done = await completeGoogle(c.req.query("code") || "", c.req.query("state") || "");
+    if (!done) return c.redirect(libraryReturn("youtube", "fail"));
+    const vault = parseVault([]);
+    const ctx = oauthContext(secret, done.profileId, done.accountId, "youtube", vault);
+    ctx.save(done.data, { name: done.name, status: "active" });
+    const box = vault.boxes.get(done.accountId);
+    if (!box) return c.redirect(libraryReturn("youtube", "fail"));
+    return c.redirect(libraryReturn("youtube", "ok", issueTicket(secret, box)));
   } catch {
-    return c.redirect("/settings?kick=retry");
+    return c.redirect(libraryReturn("youtube", "fail"));
   }
 });
 
-app.post("/api/accounts/kick/claim", async (c) => {
+app.get("/api/accounts/twitch/callback", async (c) => {
   const secret = deviceSecret(c);
+  if (!secret || !unlocked(c)) return c.redirect(libraryReturn("twitch", "fail"));
+  try {
+    const done = await completeTwitch(c.req.query("code") || "", c.req.query("state") || "");
+    if (!done) return c.redirect(libraryReturn("twitch", "fail"));
+    const vault = parseVault([]);
+    const ctx = oauthContext(secret, done.profileId, done.accountId, "twitch", vault);
+    ctx.save(done.data, { name: done.name, status: "active" });
+    const box = vault.boxes.get(done.accountId);
+    if (!box) return c.redirect(libraryReturn("twitch", "fail"));
+    return c.redirect(libraryReturn("twitch", "ok", issueTicket(secret, box)));
+  } catch {
+    return c.redirect(libraryReturn("twitch", "fail"));
+  }
+});
+
+app.get("/api/accounts/kick/callback", async (c) => {
+  const state = c.req.query("state") || "";
+  const code = c.req.query("code") || "";
+  const secret = deviceSecret(c);
+  const pending = kickPending(state);
+  if (!secret || !unlocked(c) || !pending || !code) return c.redirect(libraryReturn("kick", "fail"));
+  const { profileId: profile, accountId } = pending;
+  const vault = parseVault([]);
+  const ctx = oauthContext(secret, profile, accountId, "kick", vault);
+  try {
+    await finishKickLogin(state, code, ctx);
+    const box = vault.boxes.get(accountId);
+    if (!box) return c.redirect(libraryReturn("kick", "fail"));
+    return c.redirect(libraryReturn("kick", "ok", issueTicket(secret, box)));
+  } catch {
+    return c.redirect(libraryReturn("kick", "fail"));
+  }
+});
+
+app.post("/api/accounts/claim", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { ticket?: string };
-  const row = body.ticket ? kickHandoff.get(body.ticket) : undefined;
-  if (!secret || !row || row.device !== secret || row.exp < Date.now()) return c.json({ error: "That Kick sign-in expired. Try again." }, 404);
-  kickHandoff.delete(body.ticket || "");
-  return c.json({ vault: { upsert: [row.box], remove: [] } });
+  const box = claimedBox(c, body.ticket || "");
+  if (!box) return c.json({ error: "That sign-in expired. Try again." }, 404);
+  return c.json({ vault: { upsert: [box], remove: [] } });
+});
+
+app.post("/api/accounts/kick/claim", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { ticket?: string };
+  const box = claimedBox(c, body.ticket || "");
+  if (!box) return c.json({ error: "That sign-in expired. Try again." }, 404);
+  return c.json({ vault: { upsert: [box], remove: [] } });
+});
+
+app.post("/api/accounts/peertube/connect", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  if ("password" in body) return c.json({ error: "Harbor does not accept PeerTube passwords." }, 400);
+  const accountId = typeof body.accountId === "string" && /^[a-zA-Z0-9_-]{8,80}$/.test(body.accountId) ? body.accountId : "";
+  let parsed: URL;
+  try {
+    parsed = new URL(typeof body.origin === "string" ? body.origin : "");
+  } catch {
+    return c.json({ error: "That PeerTube address is not valid." }, 400);
+  }
+  if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.username || parsed.password) {
+    return c.json({ error: "That PeerTube address is not valid." }, 400);
+  }
+  const access = typeof body.accessToken === "string" ? body.accessToken : "";
+  const refresh = typeof body.refreshToken === "string" ? body.refreshToken : "";
+  const clientId = typeof body.clientId === "string" ? body.clientId : "";
+  const clientSecret = typeof body.clientSecret === "string" ? body.clientSecret : "";
+  const name = typeof body.name === "string" ? body.name.slice(0, 80) : undefined;
+  const expiresIn = typeof body.expiresIn === "number" && body.expiresIn > 0 ? body.expiresIn : 3600;
+  if (!accountId || access.length < 8 || access.length > 8000 || clientId.length < 4 || clientSecret.length < 4) {
+    return c.json({ error: "PeerTube didn't return a usable sign-in." }, 400);
+  }
+  const vault = parseVault(body.vault);
+  const ctx = accountContext(c, "peertube", vault, accountId);
+  if (!ctx) return c.json({ error: "Pick a profile first." }, 400);
+  ctx.save(
+    {
+      provider: "peertube",
+      origin: parsed.origin,
+      host: parsed.host,
+      client_id: clientId,
+      client_secret: clientSecret,
+      access_token: access,
+      refresh_token: refresh,
+      expires_at: Date.now() + expiresIn * 1000,
+      name,
+    },
+    { name, status: "active" },
+  );
+  return c.json({ name, vault: vaultDelta(vault) });
 });
 
 app.post("/api/sync", async (c) => {

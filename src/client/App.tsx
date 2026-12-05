@@ -43,6 +43,7 @@ import { exportSubscriptions } from "./sub-import";
 import { PullRefresh } from "./pull-refresh";
 import { ImportPlaylists } from "./playlist-panel";
 import { FilterBar } from "./filters";
+import { loginPeerTube, SignInSheet, type OAuthFlags, type SignPhase } from "./sign-in";
 import { ImportSubscriptions } from "./import-panel";
 import { freshKeys, loadPlayerChoice, loadTabFilter, markSeen, passesFeedFilters, primeSeen, savePlayerChoice, saveTabFilter, updateAppBadge, type FilterTab, type TabFilter } from "./feed";
 import { EmbedFrame, Player } from "./player";
@@ -1074,25 +1075,41 @@ function AccountsPanel({
   auth,
   switchFor,
   existingSubs,
+  oauth,
+  oauthReady,
+  sheet,
+  phase,
+  authMessage,
+  onOpenSheet,
+  onCloseSheet,
   onSwitch,
   onSignIn,
   onSignOut,
   onUse,
   onImport,
+  onPeerTube,
   onToast,
 }: {
   accounts: AccountStatus[];
   auth: AuthStart | null;
   switchFor: PlatformId | null;
   existingSubs: ChannelRef[];
+  oauth: OAuthFlags;
+  oauthReady: boolean;
+  sheet: PlatformId | null;
+  phase: SignPhase;
+  authMessage: string;
+  onOpenSheet: (platform: PlatformId) => void;
+  onCloseSheet: () => void;
   onSwitch: (platform: PlatformId | null) => void;
-  onSignIn: (platform: PlatformId) => void;
+  onSignIn: (platform: PlatformId, method: "oauth" | "device") => void;
   onSignOut: (account: AccountStatus) => void;
   onUse: (account: AccountStatus) => void;
   onImport: (channels: ChannelRef[]) => void;
+  onPeerTube: (input: { origin: string; username: string; password: string }) => Promise<void>;
   onToast: (text: string) => void;
 }) {
-  const canSignIn = new Set<PlatformId>(["youtube", "twitch", "kick"]);
+  const canSignIn = new Set<PlatformId>(["youtube", "twitch", "kick", "peertube"]);
   const [openSite, setOpenSite] = useState<PlatformId | null>(null);
   const [importSite, setImportSite] = useState<PlatformId | null>(null);
   function exportSubs() {
@@ -1111,7 +1128,8 @@ function AccountsPanel({
       {PLATFORMS.map((site) => {
         const rows = accounts.filter((account) => account.platform === site);
         const active = rows.find((account) => account.selected) || rows[0];
-        const signedIn = Boolean(active && active.status !== "expired");
+        const expired = active?.status === "expired";
+        const signedIn = Boolean(active && !expired);
         const open = openSite === site;
         return (
           <div className="stack" key={site}>
@@ -1122,14 +1140,14 @@ function AccountsPanel({
               onClick={() => setOpenSite(open ? null : site)}
             >
               <span className="row"><PlatformIcon id={site} />{PLATFORM_LABEL[site]}</span>
-              <span className="subline">{signedIn ? "Signed in" : "Not signed in"}</span>
+              <span className="subline">{expired ? "Sign in again" : signedIn ? `Signed in${active?.name ? ` as ${active.name}` : ""}` : "Not signed in"}</span>
             </button>
             {open && (
               <div className="stack">
                 <p className="subline">{SIGN_IN_LINE[site]}{signedIn && active?.name ? ` Signed in as ${active.name}.` : ""}</p>
                 <div className="row">
-                  {canSignIn.has(site) && !signedIn && (
-                    <button className="primary" type="button" onClick={() => onSignIn(site)}>Sign in</button>
+                  {!signedIn && (
+                    <button className="primary account-cta" type="button" onClick={() => onOpenSheet(site)}>{expired ? "Sign in again" : "Sign in"}</button>
                   )}
                   {canSignIn.has(site) && signedIn && active && (
                     <button className="primary" type="button" onClick={() => onSignOut(active)}>Sign out</button>
@@ -1140,7 +1158,7 @@ function AccountsPanel({
                       { id: "export", label: "Export", onSelect: exportSubs },
                       { id: "notify", label: "Notifications", onSelect: () => { void enablePush(existingSubs.filter((item) => item.source === site)).then(onToast); } },
                       ...(canSignIn.has(site) && rows.length > 1 ? [{ id: "switch", label: "Switch account", onSelect: () => onSwitch(switchFor === site ? null : site) }] : []),
-                      ...(canSignIn.has(site) && signedIn ? [{ id: "add", label: "Add another account", onSelect: () => onSignIn(site) }] : []),
+                      ...(canSignIn.has(site) && signedIn ? [{ id: "add", label: "Add another account", onSelect: () => onOpenSheet(site) }] : []),
                     ]}
                   />
                 </div>
@@ -1159,14 +1177,25 @@ function AccountsPanel({
           </div>
         );
       })}
-      {auth?.mode === "device" && (
-        <div className="panel">
-          <p>{auth.message}</p>
-          <p><a href={auth.verificationUrl} target="_blank" rel="noreferrer">{auth.verificationUrl}</a></p>
-          <code>{auth.userCode}</code>
-        </div>
+      {sheet && (
+        <SignInSheet
+          platform={sheet}
+          oauth={oauth}
+          oauthReady={oauthReady}
+          auth={auth}
+          phase={phase}
+          message={authMessage}
+          onClose={onCloseSheet}
+          onDevice={() => onSignIn(sheet, "device")}
+          onOAuth={() => onSignIn(sheet, "oauth")}
+          onPeerTube={onPeerTube}
+          onImport={() => {
+            onCloseSheet();
+            setImportSite(sheet);
+            setOpenSite(sheet);
+          }}
+        />
       )}
-      {auth?.mode === "unavailable" && <p className="warning">{auth.message}</p>}
     </section>
   );
 }
@@ -1426,8 +1455,16 @@ function SubscriptionsPanel() {
 function SettingsRedirect() {
   const location = useLocation();
   const hash = location.hash.replace("#", "");
-  const section = ["accounts", "feed", "notifications", "backup", "family"].includes(hash) ? hash : "";
-  return <Navigate to={`/library?tab=settings${section ? `&section=${section}` : ""}`} replace />;
+  const incoming = new URLSearchParams(location.search);
+  const section = ["accounts", "feed", "notifications", "backup", "family"].includes(hash) ? hash : incoming.get("section") || "";
+  const next = new URLSearchParams();
+  next.set("tab", "settings");
+  if (section) next.set("section", section);
+  for (const key of ["kick", "signin", "ticket", "result"]) {
+    const value = incoming.get(key);
+    if (value) next.set(key, value);
+  }
+  return <Navigate to={`/library?${next.toString()}`} replace />;
 }
 
 function HistoryPanel() {
@@ -1485,6 +1522,12 @@ function SettingsPage() {
   const [platform, setPlatform] = useState<PlatformId | null>(null);
   const [pendingAccount, setPendingAccount] = useState<string | null>(null);
   const [switchFor, setSwitchFor] = useState<PlatformId | null>(null);
+  const [oauth, setOauth] = useState<OAuthFlags>({ google: false, twitch: false, kick: false });
+  const [oauthReady, setOauthReady] = useState(false);
+  const [sheet, setSheet] = useState<PlatformId | null>(null);
+  const [phase, setPhase] = useState<SignPhase>("idle");
+  const [authMessage, setAuthMessage] = useState("");
+  const claimed = useRef(false);
   const [pushNote, setPushNote] = useState("");
   const [code, setCode] = useState("");
   const [qr, setQr] = useState("");
@@ -1496,23 +1539,64 @@ function SettingsPage() {
     if (!navigator.onLine) return;
     api.accounts().then((data) => {
       setAccounts(data.accounts);
-    }).catch(() => undefined);
-    const ticket = params.get("kick");
-    if (ticket && ticket !== "retry") {
-      api.claimKick(ticket).then(() => api.accounts()).then((data) => setAccounts(data.accounts)).catch(() => undefined);
+      if (data.oauth) setOauth(data.oauth);
+      setOauthReady(true);
+    }).catch(() => setOauthReady(true));
+  }, [lib.profile.id]);
+  useEffect(() => {
+    if (claimed.current) return;
+    const signin = params.get("signin");
+    const kick = params.get("kick");
+    const result = params.get("result");
+    const ticket = params.get("ticket") || (kick && kick !== "retry" ? kick : "");
+    const returned = (signin && ["youtube", "twitch", "kick", "rumble", "peertube"].includes(signin) ? signin : kick ? "kick" : "") as PlatformId | "";
+    if (!returned) return;
+    claimed.current = true;
+    const next = new URLSearchParams(params);
+    for (const key of ["signin", "ticket", "result", "kick"]) next.delete(key);
+    setParams(next, { replace: true });
+    setSheet(returned);
+    if (result === "fail" || kick === "retry" || !ticket) {
+      setPhase("error");
+      setAuthMessage("Sign-in didn't finish. Nothing was saved. Try again.");
+      return;
     }
+    setPhase("working");
+    api.claimOauth(ticket).then(async () => {
+      const data = await api.accounts();
+      setAccounts(data.accounts);
+      if (data.oauth) setOauth(data.oauth);
+      const named = data.accounts.find((account) => account.platform === returned && account.selected);
+      const text = named?.name ? `Signed in as ${named.name}.` : "Signed in.";
+      setPhase("success");
+      setAuthMessage(text);
+      lib.showToast(text);
+      window.dispatchEvent(new Event("harbor-refresh"));
+    }).catch(() => {
+      setPhase("error");
+      setAuthMessage("That sign-in expired. Try again.");
+    });
   }, [lib.profile.id]);
   useEffect(() => {
     if (!auth || auth.mode !== "device" || !platform || !pendingAccount) return;
     const timer = window.setInterval(async () => {
       const result = await api.pollAuth(platform, pendingAccount).catch(() => null);
-      if (result?.done) {
+      if (!result) return;
+      if (result.done) {
         window.clearInterval(timer);
         setAuth(null);
+        setPhase("success");
+        setAuthMessage(result.message);
         lib.showToast(result.message);
         const data = await api.accounts();
         setAccounts(data.accounts);
         window.dispatchEvent(new Event("harbor-refresh"));
+        return;
+      }
+      if (/start sign-in again|expired/i.test(result.message)) {
+        window.clearInterval(timer);
+        setPhase("error");
+        setAuthMessage(result.message);
       }
     }, 3000);
     return () => window.clearInterval(timer);
@@ -1524,13 +1608,58 @@ function SettingsPage() {
     next.set("section", section);
     setParams(next, { replace: true });
   }
-  async function beginSignIn(site: PlatformId) {
+  function openSheet(site: PlatformId) {
+    setSheet(site);
+    if (platform === site && (phase === "working" || phase === "waiting")) return;
+    setAuth(null);
+    setPhase("idle");
+    setAuthMessage("");
+  }
+  async function beginSignIn(site: PlatformId, method: "oauth" | "device") {
     const accountId = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
-    const started = await api.startAuth(site, accountId);
     setPlatform(site);
-    setPendingAccount(started.accountId || accountId);
-    setAuth(started);
-    if (started.mode === "redirect" && started.verificationUrl) window.location.href = started.verificationUrl;
+    setSheet(site);
+    setPhase("working");
+    setAuth(null);
+    setAuthMessage("");
+    try {
+      const started = await api.startAuth(site, accountId, method);
+      setPendingAccount(started.accountId || accountId);
+      setAuth(started);
+      if (started.mode === "redirect" && started.verificationUrl) {
+        window.location.assign(started.verificationUrl);
+        return;
+      }
+      if (started.mode === "unavailable") {
+        setPhase("error");
+        setAuthMessage(started.message);
+        return;
+      }
+      setPhase("waiting");
+      setAuthMessage(started.message);
+    } catch (error) {
+      setPhase("error");
+      setAuthMessage(error instanceof Error ? error.message : "Sign-in didn't start.");
+    }
+  }
+  async function connectPeerTube(input: { origin: string; username: string; password: string }) {
+    const accountId = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+    setPhase("working");
+    setAuthMessage("");
+    try {
+      const session = await loginPeerTube(input);
+      await api.connectPeerTube({ accountId, ...session });
+      const data = await api.accounts();
+      setAccounts(data.accounts);
+      const text = session.name ? `Signed in as ${session.name}.` : "Signed in.";
+      setPhase("success");
+      setAuthMessage(text);
+      lib.showToast(text);
+      window.dispatchEvent(new Event("harbor-refresh"));
+    } catch (error) {
+      setPhase("error");
+      setAuthMessage(error instanceof Error ? error.message : "Sign-in didn't finish.");
+    }
   }
   return (
     <>
@@ -1544,11 +1673,19 @@ function SettingsPage() {
       <div className="stack">
         {requested === "accounts" && <AccountsPanel
           accounts={accounts}
-          auth={auth}
+          auth={platform === sheet ? auth : null}
           switchFor={switchFor}
           existingSubs={lib.subs}
+          oauth={oauth}
+          oauthReady={oauthReady}
+          sheet={sheet}
+          phase={phase}
+          authMessage={authMessage}
+          onOpenSheet={openSheet}
+          onCloseSheet={() => setSheet(null)}
           onSwitch={setSwitchFor}
           onSignIn={beginSignIn}
+          onPeerTube={connectPeerTube}
           onSignOut={async (account) => {
             await api.logout(account.platform, account.id);
             setAccounts((await api.accounts()).accounts);

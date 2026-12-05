@@ -1,4 +1,5 @@
 import type { AuthStart, VideoDetails, VideoItem } from "../../shared/types.js";
+import { twitchAuthUrl } from "../oauth-web.js";
 import { formatDuration, formatViews } from "../../shared/time.js";
 import { SourceError, cached, fetchJSON } from "../http.js";
 import { signMedia } from "../media.js";
@@ -227,14 +228,19 @@ export const twitch: SourceModule = {
       .filter((item): item is VideoItem => Boolean(item));
     return { items };
   },
-  async startAuth(ctx) {
-    const clientId = process.env.TWITCH_CLIENT_ID || "";
-    const clientSecret = process.env.TWITCH_CLIENT_SECRET || "";
+  async startAuth(ctx, origin, method) {
+    const clientId = (process.env.TWITCH_CLIENT_ID || "").trim();
+    const clientSecret = (process.env.TWITCH_CLIENT_SECRET || "").trim();
     if (!clientId || !clientSecret) {
       return {
         mode: "unavailable",
         message: "Whoever hosts Harbor needs to create a free Twitch application and set TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET. Until then you can still watch, follow channels inside Harbor, and keep history on this device.",
       } satisfies AuthStart;
+    }
+    if (method === "oauth") {
+      const started = twitchAuthUrl(origin, ctx.profileId, ctx.accountId);
+      if ("error" in started) return { mode: "unavailable", message: started.error } satisfies AuthStart;
+      return { mode: "redirect", verificationUrl: started.url, message: "Twitch will ask you to authorize Harbor, then bring you back." } satisfies AuthStart;
     }
     const body = new URLSearchParams({ client_id: clientId, scopes: "user:read:follows" });
     const response = await fetch("https://id.twitch.tv/oauth2/device", { method: "POST", body });

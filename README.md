@@ -43,7 +43,7 @@ Open `http://localhost:8787`.
 
 Render, Fly, or a small always-on computer all work. One process serves the site and the small API.
 
-On Render's free plan the disk is wiped whenever the service sleeps or redeploys, so Harbor does not store logins on the server. `render.yaml` is a free Node web service with a `/healthz` check. Set `FAMILY_PASSCODE` (the family phrase) and `SESSION_PEPPER` (a long random string; Render can generate it). Optional: `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET`, and `KICK_REDIRECT_URI`.
+On Render's free plan the disk is wiped whenever the service sleeps or redeploys, so Harbor does not store logins on the server. `render.yaml` is a free Node web service with a `/healthz` check. Set `FAMILY_PASSCODE` (the family phrase) and `SESSION_PEPPER` (a long random string; Render can generate it). Optional sign-in keys: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET`, and the matching redirect URI for each. Leave them empty and those buttons stay hidden.
 
 Signed-in YouTube, Twitch, and Kick sessions are encrypted with that pepper plus this device and this person, then kept in the browser. The server can forget them. They are not in the export file or the sync code. The passcode unlock is a signed cookie, so it still works after a restart.
 
@@ -51,11 +51,14 @@ The first open after a sleep shows "Waking up" and keeps retrying. You can open 
 
 On an iPhone, saved videos live in Safari's storage for this site. iOS can delete that when the phone is full. Add Harbor to the home screen, stay out of Private Browsing, and tap "Ask to keep downloads". Apple can still clear them.
 
-Optional sign-in keys, only if you want watches and follows to come from the real site:
+Optional sign-in keys. Each button stays hidden until its keys are set. None of these charge a fee.
 
-- YouTube works without extra keys. Harbor shows a code, you enter it at youtube.com/activate.
-- Twitch needs a free application at https://dev.twitch.tv/console/apps. Put the id and secret in `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET`.
-- Kick needs a developer app and `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET`, and `KICK_REDIRECT_URI` (the public Harbor address plus `/api/accounts/kick/callback`).
+- YouTube code sign-in works with no keys. Harbor shows a code, you allow it at youtube.com/activate, and watches can be sent to YouTube.
+- Sign in with Google: [Google Cloud Console](https://console.cloud.google.com/apis/credentials), OAuth client type Web application. Enable YouTube Data API v3. Authorized redirect URI `https://harbor-0v8r.onrender.com/api/accounts/google/callback`. Scope `https://www.googleapis.com/auth/youtube.readonly`. Put the client id and secret in `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Cost is $0 inside the free quota of 10,000 units a day. While the consent screen is in Testing, add your Google account as a test user; those refresh tokens last 7 days. Publishing the app removes that limit. This path imports subscriptions. It does not send watches to YouTube.
+- Twitch: a free app at https://dev.twitch.tv/console/apps, category Application Integration. OAuth Redirect URL `https://harbor-0v8r.onrender.com/api/accounts/twitch/callback`. Scope `user:read:follows`. Set `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET`.
+- Kick: a free app at https://kick.com/settings/developer. Redirect URI `https://harbor-0v8r.onrender.com/api/accounts/kick/callback` in `KICK_REDIRECT_URI`, plus `KICK_CLIENT_ID` and `KICK_CLIENT_SECRET`. Scope `user:read`.
+- Rumble has no sign-in for other apps. Follows stay on the device.
+- PeerTube needs no host keys. The phone signs in to that one site directly. The password is not sent to Harbor.
 
 ## What stays where
 

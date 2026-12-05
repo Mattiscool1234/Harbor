@@ -1,8 +1,8 @@
-import type { VideoDetails, VideoItem } from "../../shared/types.js";
+import type { ChannelRef, VideoDetails, VideoItem } from "../../shared/types.js";
 import { formatDuration, formatViews } from "../../shared/time.js";
-import { cached, fetchJSON } from "../http.js";
+import { cached, fetchJSON, SourceError } from "../http.js";
 import { signMedia } from "../media.js";
-import type { SourceModule } from "./types.js";
+import type { AccountContext, SourceModule } from "./types.js";
 
 const SEP = "https://sepiasearch.org";
 
@@ -63,8 +63,8 @@ export const peertube: SourceModule = {
   id: "peertube",
   label: "PeerTube",
   accountNote:
-    "PeerTube accounts belong to each instance, and there isn't one login that covers all of them. Harbor keeps PeerTube subscriptions on this device. Playback uses the instance's own file or HLS playlist.",
-  sessionNote: "No PeerTube session is stored on the server.",
+    "Each PeerTube site has its own login. Harbor asks that site from this phone, then keeps the token encrypted on this device. Playback uses the site's own file or HLS playlist.",
+  sessionNote: "The PeerTube token is encrypted in this browser for this profile. The password is not stored.",
   async search(query) {
     const items = await cached(`pt-search:${query.toLowerCase()}`, 120_000, () => searchSepia(query));
     return { items };
@@ -154,4 +154,84 @@ export const peertube: SourceModule = {
     });
     return { items };
   },
+  async logout(ctx) {
+    ctx.clear();
+  },
+  async accountFollows(ctx) {
+    const session = await freshPeerTube(ctx);
+    if (!session) return [];
+    const data = await fetchJSON<{ data?: { name?: string; displayName?: string; host?: string; avatars?: { path?: string }[] }[] }>(
+      `${session.origin}/api/v1/users/me/subscriptions?count=100`,
+      12000,
+      { headers: { Authorization: `Bearer ${session.access_token}` } },
+    );
+    const found: ChannelRef[] = [];
+    for (const channel of data.data || []) {
+      const name = channel.name || "";
+      const host = channel.host || session.host;
+      if (!name) continue;
+      const avatar = channel.avatars?.[0]?.path ? `https://${host}${channel.avatars[0].path}` : undefined;
+      found.push({ source: "peertube", id: `${host}~${name}`, name: channel.displayName || name, avatar, handle: `${name}@${host}` });
+    }
+    return found.slice(0, 200);
+  },
+  async accountSubscriptions(ctx) {
+    const follows = (await this.accountFollows!(ctx)).slice(0, 6);
+    const groups = await Promise.all(
+      follows.map(async (channel) => {
+        try {
+          const page = await this.channelVideos(channel.id);
+          return page.items.slice(0, 4);
+        } catch {
+          return [];
+        }
+      }),
+    );
+    return groups.flat().slice(0, 24);
+  },
 };
+
+interface PeerTubeSession {
+  provider: "peertube";
+  origin: string;
+  host: string;
+  client_id: string;
+  client_secret: string;
+  access_token: string;
+  refresh_token?: string;
+  expires_at: number;
+  name?: string;
+}
+
+async function freshPeerTube(ctx: AccountContext): Promise<PeerTubeSession | null> {
+  const saved = ctx.load<PeerTubeSession>();
+  if (!saved || saved.provider !== "peertube" || !saved.access_token || !saved.origin) return null;
+  if (saved.expires_at > Date.now() + 30_000) return saved;
+  if (!saved.refresh_token) {
+    ctx.save(saved, { name: saved.name, status: "expired" });
+    throw new SourceError("PeerTube needs you to sign in again", "unavailable");
+  }
+  const response = await fetch(`${saved.origin}/api/v1/users/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: saved.client_id,
+      client_secret: saved.client_secret,
+      grant_type: "refresh_token",
+      refresh_token: saved.refresh_token,
+    }),
+  });
+  const data = (await response.json().catch(() => ({}))) as { access_token?: string; refresh_token?: string; expires_in?: number };
+  if (!response.ok || !data.access_token) {
+    ctx.save(saved, { name: saved.name, status: "expired" });
+    throw new SourceError("PeerTube needs you to sign in again", "unavailable");
+  }
+  const next: PeerTubeSession = {
+    ...saved,
+    access_token: data.access_token,
+    refresh_token: data.refresh_token || saved.refresh_token,
+    expires_at: Date.now() + (data.expires_in || 3600) * 1000,
+  };
+  ctx.save(next, { name: saved.name, status: "active" });
+  return next;
+}

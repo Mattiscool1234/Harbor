@@ -207,9 +207,9 @@ export const kick: SourceModule = {
     return { items: live ? [live, ...items] : items };
   },
   async startAuth(ctx, origin) {
-    const clientId = process.env.KICK_CLIENT_ID || "";
-    const redirect = process.env.KICK_REDIRECT_URI || `${origin}/api/accounts/kick/callback`;
-    if (!clientId || !process.env.KICK_CLIENT_SECRET) {
+    const clientId = (process.env.KICK_CLIENT_ID || "").trim();
+    const redirect = (process.env.KICK_REDIRECT_URI || `${origin}/api/accounts/kick/callback`).trim();
+    if (!clientId || !(process.env.KICK_CLIENT_SECRET || "").trim()) {
       return {
         mode: "unavailable",
         message: "Kick sign-in needs a Kick developer app. The host sets KICK_CLIENT_ID, KICK_CLIENT_SECRET, and KICK_REDIRECT_URI. Watching and local follows work without it. Kick's API still won't sync watch history.",
@@ -274,8 +274,8 @@ export async function finishKickLogin(state: string, code: string, ctx: AccountC
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       grant_type: "authorization_code",
-      client_id: process.env.KICK_CLIENT_ID || "",
-      client_secret: process.env.KICK_CLIENT_SECRET || "",
+      client_id: (process.env.KICK_CLIENT_ID || "").trim(),
+      client_secret: (process.env.KICK_CLIENT_SECRET || "").trim(),
       redirect_uri: flow.redirect,
       code,
       code_verifier: flow.verifier,

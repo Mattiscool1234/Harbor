@@ -21,7 +21,7 @@ export interface SourceModule {
   channelVideos(id: string): Promise<PageResult>;
   accountNote: string;
   sessionNote: string;
-  startAuth?(ctx: AccountContext, origin: string): Promise<AuthStart>;
+  startAuth?(ctx: AccountContext, origin: string, method?: "oauth" | "device"): Promise<AuthStart>;
   pollAuth?(ctx: AccountContext): Promise<{ done: boolean; name?: string; message: string }>;
   logout?(ctx: AccountContext): Promise<void>;
   accountSubscriptions?(ctx: AccountContext): Promise<VideoItem[]>;
