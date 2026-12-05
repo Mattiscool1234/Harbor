@@ -1,28 +1,18 @@
 import type { VideoDetails, VideoItem } from "../../shared/types.js";
 import { SourceError, cached, fetchText } from "../http.js";
+import { relayText } from "../relay.js";
 import type { SourceModule } from "./types.js";
 
 const UA_NOTE =
   "Rumble has no public sign-in API for other apps. A password form would just send your password through Harbor. Playback uses Rumble's own player on your device. Subscriptions stay on this device.";
 
-function relayConfig(): { base: string; key: string } | null {
-  const base = (process.env.RUMBLE_RELAY_URL || "").trim().replace(/\/$/, "");
-  const key = (process.env.RUMBLE_RELAY_KEY || "").trim();
-  return base && key ? { base, key } : null;
-}
-
-export async function rumbleGetText(url: string, timeoutMs = 14000): Promise<string> {
-  const relay = relayConfig();
-  if (relay) {
-    const response = await fetch(`${relay.base}/?url=${encodeURIComponent(url)}`, {
-      headers: { "x-relay-key": relay.key, Accept: "text/html,application/json;q=0.9,*/*;q=0.8" },
-      signal: AbortSignal.timeout(timeoutMs),
-      redirect: "follow",
-    });
-    const text = await response.text();
-    if (!response.ok) throw new SourceError(`${response.status} from the Rumble relay`, response.status === 404 ? "notfound" : "unavailable");
-    return text;
+export async function rumbleGetText(url: string, timeoutMs = 20000): Promise<string> {
+  const relayOn = Boolean((process.env.RUMBLE_RELAY_URL || "").trim() && (process.env.RUMBLE_RELAY_KEY || "").trim());
+  for (let attempt = 0; attempt < (relayOn ? 2 : 1); attempt++) {
+    const relayed = await relayText(url, timeoutMs + attempt * 8000);
+    if (relayed && !isChallenge(relayed)) return relayed;
   }
+  if (relayOn) throw new SourceError("Rumble didn't answer just now.", "unavailable");
   return fetchText(url, timeoutMs);
 }
 
@@ -41,9 +31,28 @@ function videoIdFromHref(href: string): string | null {
   return match?.[1] || null;
 }
 
-function parseListing(html: string): VideoItem[] {
+function isChallenge(html: string) {
+  return /just a moment|cf-browser-verification|challenge-platform/i.test(html.slice(0, 800));
+}
+
+export function parseRumbleListing(html: string): VideoItem[] {
   const items: VideoItem[] = [];
   const seen = new Set<string>();
+  const cards = html.matchAll(/class="video-item--a"[^>]*href="([^"]+)"[\s\S]{0,900}?class="video-item--title"[^>]*>([^<]+)/gi);
+  for (const card of cards) {
+    const id = videoIdFromHref(card[1]);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const by = html.slice(card.index || 0, (card.index || 0) + 1200).match(/class="video-item--by-a"[^>]*>([^<]+)/i)?.[1];
+    items.push({
+      source: "rumble",
+      id,
+      title: decodeHtml(card[2]).trim() || "Rumble video",
+      channel: { source: "rumble", id: "rumble", name: by ? decodeHtml(by).trim() : "Rumble" },
+    });
+    if (items.length >= 24) return items;
+  }
+  if (items.length) return items;
   const pattern = /href="([^"]*rumble\.com\/v[^"]+|\/v[^"]+)"[^>]*>([\s\S]{0,400}?)<\/a>/gi;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(html)) && items.length < 30) {
@@ -79,6 +88,10 @@ function parseListing(html: string): VideoItem[] {
   return items;
 }
 
+function decodeHtml(value: string) {
+  return value.replace(/&amp;/g, "&").replace(/&quot;/g, "\"").replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+}
+
 function embedIdFromHtml(html: string): string | null {
   return html.match(/rumble\.com\/embed\/([a-zA-Z0-9]+)/i)?.[1] || null;
 }
@@ -111,9 +124,8 @@ export const rumble: SourceModule = {
     const html = await cached(`rumble-search:${query.toLowerCase()}`, 120_000, () =>
       rumbleGetText(`https://rumble.com/search/video?q=${encodeURIComponent(query)}`),
     );
-    const items = parseListing(html);
-    if (!items.length) throw new SourceError("Rumble didn't return any videos", "unavailable");
-    return { items };
+    if (isChallenge(html)) throw new SourceError("Rumble didn't answer just now.", "unavailable");
+    return { items: parseRumbleListing(html) };
   },
   async trending() {
     return [];
@@ -144,7 +156,7 @@ export const rumble: SourceModule = {
   async channelVideos(id) {
     const path = id.startsWith("c/") || id.startsWith("user/") ? `/${id}` : `/c/${id}`;
     const html = await rumbleGetText(abs(path));
-    const items = parseListing(html).map((item) => ({ ...item, channel: { source: "rumble" as const, id, name: id } }));
+    const items = parseRumbleListing(html).map((item) => ({ ...item, channel: { source: "rumble" as const, id, name: item.channel.name === "Rumble" ? id : item.channel.name } }));
     return { items };
   },
 };

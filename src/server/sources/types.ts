@@ -22,7 +22,7 @@ export interface SourceModule {
   accountNote: string;
   sessionNote: string;
   startAuth?(ctx: AccountContext, origin: string, method?: "oauth" | "device"): Promise<AuthStart>;
-  pollAuth?(ctx: AccountContext): Promise<{ done: boolean; name?: string; message: string }>;
+  pollAuth?(ctx: AccountContext, hint?: { deviceCode?: string }): Promise<{ done: boolean; name?: string; message: string; expired?: boolean }>;
   logout?(ctx: AccountContext): Promise<void>;
   accountSubscriptions?(ctx: AccountContext): Promise<VideoItem[]>;
   /** Channels this signed-in account follows, for import onto the device. */

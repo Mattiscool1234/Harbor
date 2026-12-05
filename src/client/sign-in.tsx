@@ -182,7 +182,10 @@ export function SignInSheet({
         {phase === "waiting" && code && <p className="subline">After allowing, come back to Harbor.</p>}
         {phase === "success" && <p className="signin-ok" role="status">{message || "Signed in."}</p>}
         {phase === "error" && <p className="signin-bad" role="status">{message || "Sign-in didn't finish. Nothing was saved."}</p>}
-        {phase === "error" && (platform === "youtube" || platform === "twitch") && (
+        {phase === "error" && platform === "youtube" && (
+          <button className="primary account-cta" type="button" onClick={onDevice}>Get a new code</button>
+        )}
+        {phase === "error" && platform === "twitch" && (
           <button className="ghost" type="button" onClick={onDevice}>Try again</button>
         )}
         {phase === "success" && <button className="primary account-cta" type="button" onClick={onClose}>Done</button>}

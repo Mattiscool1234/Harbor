@@ -73,8 +73,8 @@ export const api = {
   accounts: () => request<{ accounts: AccountStatus[]; platforms: PlatformAccountInfo[]; oauth?: { google: boolean; twitch: boolean; kick: boolean } }>("/api/accounts", {}, { vault: true }),
   startAuth: (platform: string, accountId: string, method: "oauth" | "device" = "device") =>
     request<AuthStart>(`/api/accounts/${platform}/start`, { accountId, method }, { vault: true }),
-  pollAuth: (platform: string, accountId: string) =>
-    request<{ done: boolean; name?: string; message: string }>(`/api/accounts/${platform}/poll`, { accountId }, { vault: true }),
+  pollAuth: (platform: string, accountId: string, deviceCode?: string) =>
+    request<{ done: boolean; name?: string; message: string; expired?: boolean }>(`/api/accounts/${platform}/poll`, { accountId, deviceCode }, { vault: true }),
   logout: (platform: string, accountId: string) => request(`/api/accounts/${platform}/logout`, { accountId }, { vault: true }),
   follows: (platform: string) => request<{ channels: ChannelRef[]; message?: string }>(`/api/accounts/${platform}/follows`, {}, { vault: true }),
   accountPlaylists: (platform: string) => request<{ playlists: { name: string; items: PlaylistVideo[] }[]; message?: string }>(`/api/accounts/${platform}/playlists`, {}, { vault: true }),

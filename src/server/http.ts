@@ -95,6 +95,9 @@ export async function pool<T, R>(items: T[], limit: number, worker: (item: T) =>
 
 export function warningFrom(error: unknown, platform: string): string {
   if (platform === "Rumble") return "Rumble didn't answer just now.";
+  if (platform === "Kick" && error instanceof SourceError && error.code === "blocked") {
+    return "Kick is still blocking Harbor, so Kick's list may be empty.";
+  }
   if (error instanceof SourceError && error.code === "blocked") {
     return `${platform} is blocking this server, so that catalog may be empty until you run Harbor somewhere the site allows.`;
   }
