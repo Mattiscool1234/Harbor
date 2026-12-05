@@ -6,8 +6,10 @@ import { Hono } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import type { PlatformId, VideoItem } from "../shared/types.js";
 import { PLATFORMS } from "../shared/types.js";
-import { warningFrom } from "./http.js";
+import { EMBED_FRAME_CSP, routeEmbed } from "../shared/embed.js";
+import { warningFrom, SourceError } from "./http.js";
 import { proxyMedia, readMediaToken } from "./media.js";
+import { pushConfigured, upsertPushDevice } from "./push-store.js";
 import { byDate, dedupe, interleave, sourceFor, sources } from "./sources/index.js";
 import { finishKickLogin, kickPending } from "./sources/kick.js";
 import type { AccountContext } from "./sources/types.js";
@@ -179,7 +181,8 @@ app.post("/api/home", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { platforms?: string[]; subscriptions?: { source: PlatformId; id: string }[]; vault?: unknown };
   const vault = parseVault(body.vault);
   const enabled = platformsFrom(body.platforms);
-  const subs = (body.subscriptions || []).filter((item) => enabled.includes(item.source) && item.id).slice(0, 30);
+  const subs = (body.subscriptions || []).filter((item) => enabled.includes(item.source) && item.id).slice(0, 40);
+  const onlySubscriptions = Boolean((body as { onlySubscriptions?: boolean }).onlySubscriptions);
   const warnings: string[] = [];
   const groups: VideoItem[][] = [];
 
@@ -187,7 +190,7 @@ app.post("/api/home", async (c) => {
   if (ctx && enabled.includes("youtube")) {
     try {
       const videos = await sources.youtube.accountSubscriptions?.(ctx);
-      if (videos?.length) groups.push(videos);
+      if (videos?.length) groups.push(videos.map((item) => ({ ...item, followed: true })));
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       if (/auth|expired|revoked|invalid_grant/i.test(message)) warnings.push("YouTube needs you to sign in again on this profile.");
@@ -197,7 +200,7 @@ app.post("/api/home", async (c) => {
   if (twitchCtx && enabled.includes("twitch")) {
     try {
       const videos = await sources.twitch.accountSubscriptions?.(twitchCtx);
-      if (videos?.length) groups.push(videos);
+      if (videos?.length) groups.push(videos.map((item) => ({ ...item, followed: true })));
     } catch {
       /* follows are optional */
     }
@@ -208,7 +211,7 @@ app.post("/api/home", async (c) => {
       const source = sources[sub.source];
       try {
         const page = await source.channelVideos(sub.id);
-        return page.items.slice(0, 8).map((item) => ({ ...item, channel: { ...item.channel, id: item.channel.id || sub.id } }));
+        return page.items.slice(0, 8).map((item) => ({ ...item, followed: true, channel: { ...item.channel, id: item.channel.id || sub.id } }));
       } catch (error) {
         warnings.push(warningFrom(error, source.label));
         return [] as VideoItem[];
@@ -217,7 +220,7 @@ app.post("/api/home", async (c) => {
   );
   for (const items of subResults) if (items.length) groups.push(items);
 
-  const trending = await Promise.all(
+  const trending = onlySubscriptions ? [] : await Promise.all(
     enabled.map(async (id) => {
       try {
         return (await sources[id].trending()).slice(0, 12);
@@ -276,7 +279,64 @@ app.get("/api/video", async (c) => {
   try {
     return c.json(await source.video(id));
   } catch (error) {
-    return c.json({ error: error instanceof Error ? error.message : "Couldn't open that video" }, 502);
+    const missing = error instanceof SourceError && error.code === "notfound";
+    const embed = missing ? null : routeEmbed(source.id, id);
+    if (embed) {
+      const blocked = error instanceof SourceError && error.code === "blocked";
+      return c.json({
+        source: source.id,
+        id,
+        title: `${source.label} video`,
+        live: embed.kind === "live",
+        channel: { source: source.id, id: embed.kind === "live" ? embed.id : source.id, name: source.label },
+        streams: [],
+        related: [],
+        embed,
+        playbackBlocked: true,
+        warning: blocked
+          ? `${source.label} is blocking this server. Harbor opened the site's player on your device instead.`
+          : `${source.label} didn't give this server a direct stream. Harbor opened the site's player on your device instead.`,
+      });
+    }
+    return c.json({ error: error instanceof Error ? error.message : "Couldn't open that video" }, missing ? 404 : 502);
+  }
+});
+
+app.get("/api/push/key", (c) => {
+  const publicKey = process.env.VAPID_PUBLIC_KEY || "";
+  return c.json({ publicKey: publicKey || null, configured: pushConfigured() });
+});
+
+app.post("/api/push/register", async (c) => {
+  if (!pushConfigured()) {
+    return c.json({ stored: false, message: "Notification delivery isn't configured on the server yet. New badges on this device still work." });
+  }
+  const body = (await c.req.json().catch(() => ({}))) as {
+    deviceId?: string;
+    subscription?: { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
+    channels?: { source?: string; id?: string; name?: string; notify?: boolean }[];
+  };
+  const endpoint = body.subscription?.endpoint || "";
+  const p256dh = body.subscription?.keys?.p256dh || "";
+  const auth = body.subscription?.keys?.auth || "";
+  const deviceId = body.deviceId || "";
+  if (!/^https:\/\//.test(endpoint) || !p256dh || !auth || !/^[a-zA-Z0-9_-]{8,80}$/.test(deviceId)) {
+    return c.json({ stored: false, message: "That notification registration didn't look right." }, 400);
+  }
+  const channels = (body.channels || [])
+    .filter((channel) => channel.source && channel.id && channel.name)
+    .slice(0, 40)
+    .map((channel) => ({
+      source: String(channel.source),
+      id: String(channel.id).slice(0, 200),
+      name: String(channel.name).slice(0, 120),
+      notify: channel.notify !== false,
+    }));
+  try {
+    await upsertPushDevice({ id: deviceId, endpoint, keys: { p256dh, auth }, channels });
+    return c.json({ stored: true });
+  } catch {
+    return c.json({ stored: false, message: "Couldn't save notifications. New badges on this device still work." });
   }
 });
 
@@ -468,6 +528,7 @@ app.use("/*", async (c, next) => {
     return c.body(data, 200, { "Content-Type": type, "Cache-Control": "public, max-age=3600" });
   }
   if (!existsSync(indexHtml)) return c.text("Harbor is still building. Run npm run build.", 503);
+  c.header("Content-Security-Policy", EMBED_FRAME_CSP);
   return c.html(readFileSync(indexHtml, "utf8"));
 });
 

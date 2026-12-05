@@ -146,7 +146,14 @@ export const twitch: SourceModule = {
     if (id.startsWith("live~")) {
       const login = id.slice(5);
       const info = await this.channel(login);
-      const play = await playback(login, null);
+      let play: { url: string; proxy: string | undefined } | null = null;
+      let blocked = false;
+      try {
+        play = await playback(login, null);
+      } catch (error) {
+        blocked = true;
+        if (!(error instanceof SourceError)) throw error;
+      }
       const item = info.live;
       return {
         source: "twitch",
@@ -159,10 +166,14 @@ export const twitch: SourceModule = {
         channel: info.channel,
         description: info.description,
         streams: [],
-        hlsUrl: play.url,
-        hlsProxyUrl: play.proxy,
+        hlsUrl: play?.url,
+        hlsProxyUrl: play?.proxy,
         related: (await this.channelVideos(login)).items.slice(0, 8),
-        warning: "Twitch inserts some ads into the live stream itself. Harbor plays the HLS playlist directly instead of the Twitch embed, and a preroll can still be stitched in.",
+        embed: { provider: "twitch", kind: "live", id: login },
+        playbackBlocked: blocked || !play?.url || undefined,
+        warning: blocked
+          ? "Twitch is blocking this server. Harbor opened Twitch's player on your device instead."
+          : "Twitch inserts some ads into the live stream itself. Harbor plays the HLS playlist directly instead of the Twitch embed, and a preroll can still be stitched in.",
       } satisfies VideoDetails;
     }
     const data = await gql<{ video?: GqlVideo & { owner?: { login?: string; displayName?: string } } }>(
@@ -170,15 +181,25 @@ export const twitch: SourceModule = {
       { id },
     );
     if (!data.video?.id) throw new SourceError("Twitch video not found", "notfound");
-    const play = await playback(null, data.video.id);
+    let play: { url: string; proxy: string | undefined } | null = null;
+    let blocked = false;
+    try {
+      play = await playback(null, data.video.id);
+    } catch (error) {
+      blocked = true;
+      if (!(error instanceof SourceError)) throw error;
+    }
     const item = vodItem(data.video)!;
     return {
       ...item,
       description: "",
       streams: [],
-      hlsUrl: play.url,
-      hlsProxyUrl: play.proxy,
+      hlsUrl: play?.url,
+      hlsProxyUrl: play?.proxy,
       related: [],
+      embed: { provider: "twitch", kind: "vod", id: data.video.id },
+      playbackBlocked: blocked || !play?.url || undefined,
+      warning: blocked ? "Twitch is blocking this server. Harbor opened Twitch's player on your device instead." : undefined,
     } satisfies VideoDetails;
   },
   async channel(id) {

@@ -36,6 +36,8 @@ export function defaultSettings(): UserSettings {
     },
     skipSeconds: 10,
     hideWatched: false,
+    hideShorts: false,
+    hideLive: false,
   };
 }
 

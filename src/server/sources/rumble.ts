@@ -71,6 +71,34 @@ async function embed(id: string): Promise<EmbedJS> {
   return fetchJSON<EmbedJS>(`https://rumble.com/embedJS/u3/?request=video&ver=2&v=${encodeURIComponent(id)}`);
 }
 
+function embedIdFromHtml(html: string): string | null {
+  return html.match(/rumble\.com\/embed\/([a-zA-Z0-9]+)/i)?.[1] || null;
+}
+
+/** Public page ids and embed ids usually match. oEmbed is the source of truth when Rumble answers. */
+export async function resolveRumbleEmbedId(id: string): Promise<string | null> {
+  const fallback = /^v[0-9a-z]+$/i.test(id) ? id : null;
+  const page = `https://rumble.com/${id}`;
+  try {
+    const data = await fetchJSON<{ html?: string }>(
+      `https://rumble.com/api/Media/oembed.json?url=${encodeURIComponent(page)}`,
+      6000,
+    );
+    const found = embedIdFromHtml(data.html || "");
+    if (found) return found;
+  } catch (error) {
+    if (error instanceof SourceError && error.code === "blocked") return fallback;
+  }
+  try {
+    const html = await fetchText(page, 6000);
+    const found = embedIdFromHtml(html);
+    if (found) return found;
+  } catch {
+    /* page blocked or missing */
+  }
+  return fallback;
+}
+
 function streamsFrom(data: EmbedJS) {
   const mp4 = data.ua?.mp4 || {};
   const streams = Object.entries(mp4)
@@ -114,21 +142,31 @@ export const rumble: SourceModule = {
     }
   },
   async video(id) {
-    const data = await cached(`rumble-video:${id}`, 120_000, () => embed(id));
-    const chosen = streamsFrom(data);
-    if (!chosen.streams.length && !chosen.hlsUrl) throw new SourceError("Rumble didn't include a playable file", "unavailable");
-    const authorHref = data.author?.url || "";
+    let data: EmbedJS | null = null;
+    try {
+      data = await cached(`rumble-video:${id}`, 120_000, () => embed(id));
+    } catch {
+      data = null;
+    }
+    const embedId = await resolveRumbleEmbedId(id);
+    const chosen = data ? streamsFrom(data) : { streams: [], hlsUrl: undefined, hlsProxyUrl: undefined };
+    const blocked = !chosen.streams.length && !chosen.hlsUrl;
+    if (!data && !embedId) throw new SourceError("Rumble didn't include a playable file", "unavailable");
+    const authorHref = data?.author?.url || "";
     const channelId = authorHref.split("/").filter(Boolean).pop() || "rumble";
     return {
       source: "rumble",
       id,
-      title: data.title || "Rumble video",
-      thumbnail: data.i,
-      durationSec: data.duration,
-      durationText: formatDuration(data.duration),
-      channel: { source: "rumble", id: channelId, name: data.author?.name || "Rumble" },
+      title: data?.title || "Rumble video",
+      thumbnail: data?.i,
+      durationSec: data?.duration,
+      durationText: formatDuration(data?.duration),
+      channel: { source: "rumble", id: channelId, name: data?.author?.name || "Rumble" },
       related: [],
       ...chosen,
+      embed: embedId ? { provider: "rumble", kind: "video", id: embedId } : undefined,
+      playbackBlocked: blocked || undefined,
+      warning: blocked ? "Rumble is blocking this server. Harbor opened Rumble's player on your device instead." : undefined,
     } satisfies VideoDetails;
   },
   async channel(id) {

@@ -59,8 +59,10 @@ export const api = {
   health: () => fetch("/healthz", { cache: "no-store" }),
   status: () => request<{ unlocked: boolean }>("/api/family/status"),
   unlock: (passcode: string) => request<{ unlocked: boolean }>("/api/family/unlock", { passcode }),
-  home: (platforms: string[], subscriptions: { source: string; id: string }[]) =>
-    request<FeedResponse>("/api/home", { platforms, subscriptions }, { vault: true }),
+  home: (platforms: string[], subscriptions: { source: string; id: string }[], onlySubscriptions = false) =>
+    request<FeedResponse>("/api/home", { platforms, subscriptions, onlySubscriptions }, { vault: true }),
+  pushKey: () => request<{ publicKey: string | null; configured: boolean }>("/api/push/key"),
+  registerPush: (body: unknown) => request<{ stored: boolean; message?: string }>("/api/push/register", body),
   search: (q: string, platforms: string[]) => request<FeedResponse>("/api/search", { q, platforms }),
   live: (platforms: string[]) => request<FeedResponse>("/api/live", { platforms }),
   video: (source: string, id: string) => request<VideoDetails>(`/api/video?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`),

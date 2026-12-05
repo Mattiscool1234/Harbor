@@ -16,6 +16,7 @@ export function Player({
   theater,
   onTheater,
   onProgress,
+  onStreamFailed,
   sourceUrl,
   sourceMime,
 }: {
@@ -26,6 +27,7 @@ export function Player({
   theater: boolean;
   onTheater: () => void;
   onProgress: (position: number, duration: number, completed: boolean) => void;
+  onStreamFailed?: () => void;
   sourceUrl?: string;
   sourceMime?: string;
 }) {
@@ -47,6 +49,14 @@ export function Player({
   const toastTimer = useRef(0);
   const tap = useRef({ t: 0, side: "" as string });
   const usingProxy = useRef(false);
+  const reported = useRef(false);
+  const failRef = useRef(onStreamFailed);
+  failRef.current = onStreamFailed;
+  function reportStreamFailure() {
+    if (reported.current) return;
+    reported.current = true;
+    failRef.current?.();
+  }
 
   const playable = details.streams.filter((stream) => stream.hasAudio && stream.hasVideo);
   const chosen = playable[quality] || playable[0] || details.streams[0];
@@ -66,6 +76,7 @@ export function Player({
     const audio = audioRef.current;
     if (!video || !audio || (!mediaUrl && !sourceUrl)) {
       setError(details.warning || "No playable stream was returned.");
+      if (!sourceUrl) reportStreamFailure();
       return;
     }
     setError("");
@@ -117,6 +128,7 @@ export function Player({
             return;
           }
           setError("The stream stopped before it could play.");
+          reportStreamFailure();
         });
       } else {
         el.src = src;
@@ -186,6 +198,7 @@ export function Player({
       }
       if (!el.error) return;
       setError("Playback failed. Try another quality, or the site may be blocking this server.");
+      reportStreamFailure();
     };
     el.addEventListener("timeupdate", onTime);
     el.addEventListener("ended", onEnded);
@@ -441,4 +454,21 @@ export function Player({
 
 function labelOf(category: string) {
   return LABELS[category] || category;
+}
+
+export function EmbedFrame({ title, src }: { title: string; src: string }) {
+  return (
+    <div className="player-shell">
+      <div className="player-frame">
+        <iframe
+          className="embed-frame"
+          src={src}
+          title={title}
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen; web-share"
+          allowFullScreen
+          referrerPolicy="strict-origin-when-cross-origin"
+        />
+      </div>
+    </div>
+  );
 }

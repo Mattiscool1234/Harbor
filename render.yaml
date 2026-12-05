@@ -23,3 +23,15 @@ services:
         sync: false
       - key: KICK_REDIRECT_URI
         sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
+      - key: NOTIFY_STORE_KEY
+        sync: false
+      - key: GITHUB_STORE_TOKEN
+        sync: false
+      - key: GITHUB_REPOSITORY
+        value: Mattiscool1234/Harbor

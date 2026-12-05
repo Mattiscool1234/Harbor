@@ -196,9 +196,8 @@ export const youtube: SourceModule = {
     const related = ((data.relatedStreams || []) as Record<string, unknown>[]).map(fromPiped).filter((item): item is VideoItem => Boolean(item)).slice(0, 16);
     const uploaderUrl = String(data.uploaderUrl || "");
     const duration = typeof data.duration === "number" ? data.duration : undefined;
-    if (!chosen.streams.length && !chosen.hlsUrl) {
-      throw new SourceError("YouTube didn't give this server a playable stream. The file is often blocked on datacenter addresses.", "blocked");
-    }
+    const blocked = !chosen.streams.length && !chosen.hlsUrl;
+    const low = !blocked && chosen.streams.every((stream) => parseInt(stream.quality, 10) <= 360);
     return {
       source: "youtube",
       id,
@@ -214,9 +213,13 @@ export const youtube: SourceModule = {
       channel: channelRef(uploaderUrl.split("/").pop(), String(data.uploader || "YouTube"), data.uploaderAvatar ? String(data.uploaderAvatar) : undefined),
       related,
       ...chosen,
-      warning: chosen.streams.every((stream) => parseInt(stream.quality, 10) <= 360)
-        ? "This server can only get a low-resolution YouTube file right now. Playback is still the direct stream, not the YouTube player, so YouTube's ads don't run."
-        : undefined,
+      embed: { provider: "youtube", kind: data.livestream ? "live" : "video", id },
+      playbackBlocked: blocked || undefined,
+      warning: blocked
+        ? "YouTube is blocking this server. Harbor opened YouTube's player on your device instead."
+        : low
+          ? "This server can only get a low-resolution YouTube file right now. Playback is still the direct stream, not the YouTube player, so YouTube's ads don't run."
+          : undefined,
     } satisfies VideoDetails;
   },
   async channel(id) {

@@ -15,6 +15,8 @@ export interface ChannelRef {
   name: string;
   avatar?: string;
   handle?: string;
+  /** Per-channel bell. Notifications cover new uploads and going live. */
+  notify?: boolean;
 }
 
 export interface VideoItem {
@@ -31,6 +33,8 @@ export interface VideoItem {
   channel: ChannelRef;
   live?: boolean;
   viewers?: number;
+  /** Set when this item came from a follow, not the mixed trending feed. */
+  followed?: boolean;
 }
 
 export interface StreamChoice {
@@ -43,6 +47,12 @@ export interface StreamChoice {
   bitrate?: number;
 }
 
+export interface EmbedTarget {
+  provider: "youtube" | "rumble" | "twitch" | "kick";
+  kind: "video" | "live" | "vod";
+  id: string;
+}
+
 export interface VideoDetails extends VideoItem {
   description?: string;
   streams: StreamChoice[];
@@ -52,6 +62,10 @@ export interface VideoDetails extends VideoItem {
   audioProxyUrl?: string;
   related: VideoItem[];
   warning?: string;
+  /** Official embed the browser can load when this server cannot play the file. */
+  embed?: EmbedTarget;
+  /** Direct extraction failed or the site is blocking this server. */
+  playbackBlocked?: boolean;
 }
 
 export interface ChannelInfo {
@@ -108,6 +122,8 @@ export interface UserSettings {
   sponsor: Record<string, SponsorAction>;
   skipSeconds: number;
   hideWatched: boolean;
+  hideShorts: boolean;
+  hideLive: boolean;
 }
 
 export interface AccountStatus {
