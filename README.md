@@ -1,1 +1,76 @@
 # Harbor
+
+Harbor is a private video app for one family. It puts YouTube, Rumble, Twitch, Kick, and PeerTube in one dark screen you can keep on an iPhone, iPad, or computer. It plays the video file itself, not the site's own player, so the usual ad breaks from those players do not run.
+
+## Use it
+
+1. Open the Harbor link in Safari on an iPhone or iPad, or in Chrome, Edge, Safari, or Firefox on a computer.
+2. The first time, type the family passcode. That device remembers it.
+3. Type your name. Each person gets their own follows, history, and settings.
+4. Tap your picture, any time, to switch person or to switch which signed-in YouTube, Twitch, or Kick account is in use. Switching does not sign the others out.
+
+On a phone, the tabs sit at the bottom. On an iPad in landscape, or on a computer, a sidebar sits on the left and videos line up in columns. A narrow iPad Split View goes back to the phone layout.
+
+To put it on a home screen: open this site in Safari, tap Share, then Add to Home Screen. The same steps work on iPad. Chrome and Edge on a computer show an install icon in the address bar.
+
+## Change the family passcode
+
+The passcode is a setting on the computer that runs Harbor, named `FAMILY_PASSCODE`. It is not stored in the app.
+
+1. Edit `FAMILY_PASSCODE` to the new phrase.
+2. Restart Harbor.
+3. Every phone, tablet, and computer asks for the new phrase once.
+4. Follows, history, and signed-in accounts stay as they were.
+
+To also forget every saved YouTube, Twitch, and Kick login, change `SESSION_PEPPER` as well and restart. You do not need to do that for a normal passcode change.
+
+## Run it at home
+
+You need Node 22.
+
+```bash
+cp .env.example .env
+# Edit FAMILY_PASSCODE in .env
+npm install
+python3 scripts/make-icons.py
+npm run build
+npm start
+```
+
+Open `http://localhost:8787`.
+
+## Put it on the internet
+
+Render, Fly, or a small always-on computer all work. One process serves the site and the small API.
+
+On Render's free plan the disk is wiped whenever the service sleeps or redeploys, so Harbor does not store logins on the server. `render.yaml` is a free Node web service with a `/healthz` check. Set `FAMILY_PASSCODE` (the family phrase) and `SESSION_PEPPER` (a long random string; Render can generate it). Optional: `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET`, and `KICK_REDIRECT_URI`.
+
+Signed-in YouTube, Twitch, and Kick sessions are encrypted with that pepper plus this device and this person, then kept in the browser. The server can forget them. They are not in the export file or the sync code. The passcode unlock is a signed cookie, so it still works after a restart.
+
+The first open after a sleep shows "Waking up" and keeps retrying. You can open Downloads on the device without waiting. With no internet, Harbor opens straight to Downloads. A service worker keeps the app shell, and saved videos play offline, including resume and watched marks. Those marks sync when you are back online.
+
+On an iPhone, saved videos live in Safari's storage for this site. iOS can delete that when the phone is full. Add Harbor to the home screen, stay out of Private Browsing, and tap "Ask to keep downloads". Apple can still clear them.
+
+Optional sign-in keys, only if you want watches and follows to come from the real site:
+
+- YouTube works without extra keys. Harbor shows a code, you enter it at youtube.com/activate.
+- Twitch needs a free application at https://dev.twitch.tv/console/apps. Put the id and secret in `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET`.
+- Kick needs a developer app and `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET`, and `KICK_REDIRECT_URI` (the public Harbor address plus `/api/accounts/kick/callback`).
+
+## What stays where
+
+On each device, each person has their own follows, watch history, watch later list, and settings. Those are not uploaded except when you export a file or make a 15-minute sync code.
+
+Signed-in accounts are stored only for that device and that person, encrypted, and are not included in the export. You can keep two YouTube accounts, two Twitch accounts, and so on. Only the one marked "in use" supplies that site's subscriptions and receives watch pings. The others stay signed in.
+
+## Limits
+
+YouTube often refuses stream links to datacenter addresses. Harbor then asks a public Piped server for a direct file. That file can be low resolution. Signing in with the device code can help, and Google may still challenge a login that comes from a server address. Refresh tokens usually last until you revoke them. Access tokens last about an hour and are refreshed while you use Harbor.
+
+Rumble sits behind Cloudflare. Many servers, including this kind of host, cannot search or play it. A home computer sometimes can. There is no official Rumble login for other apps, so Harbor does not ask for a Rumble password.
+
+Twitch and Kick live video is their HLS playlist, not the embed. Both sites can still stitch ads into that playlist. Twitch's official API can read follows when you connect an application, but it cannot write Twitch's own watch history. Kick's official API can identify you, and it does not offer follows, watch history, or a playback link. Playback uses Kick's public channel API.
+
+PeerTube has no single family login. Subscriptions for it stay on the device.
+
+Picture in Picture and background audio depend on the browser. iPhone Safari can keep audio going from a home-screen app more reliably when you turn on Audio in the player. A normal tab often pauses when you leave it.

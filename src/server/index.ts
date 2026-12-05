@@ -1,0 +1,477 @@
+import { randomBytes } from "node:crypto";
+import { readFileSync, existsSync } from "node:fs";
+import path from "node:path";
+import { serve } from "@hono/node-server";
+import { Hono } from "hono";
+import { getCookie, setCookie } from "hono/cookie";
+import type { PlatformId, VideoItem } from "../shared/types.js";
+import { PLATFORMS } from "../shared/types.js";
+import { warningFrom } from "./http.js";
+import { proxyMedia, readMediaToken } from "./media.js";
+import { byDate, dedupe, interleave, sourceFor, sources } from "./sources/index.js";
+import { finishKickLogin, kickPending } from "./sources/kick.js";
+import type { AccountContext } from "./sources/types.js";
+import type { VaultBox, VaultDelta } from "../shared/vault.js";
+import { assertEnv, gateMatches, openBox, passcodeOk, saveSync, sealBox, signGate, takeSync } from "./store.js";
+
+assertEnv();
+
+const app = new Hono();
+const DEVICE = "harbor_device";
+const GATE = "harbor_gate";
+const unlockTries = new Map<string, { n: number; at: number }>();
+
+function clientKey(c: { req: { header: (name: string) => string | undefined } }) {
+  return (c.req.header("x-forwarded-for") || "local").split(",")[0].trim();
+}
+
+function cookieBase(c: { req: { url: string } }) {
+  const https = new URL(c.req.url).protocol === "https:" || c.req.url.startsWith("https:");
+  return { httpOnly: true, sameSite: "Lax" as const, secure: https, path: "/", maxAge: 60 * 60 * 24 * 400 };
+}
+
+function deviceSecret(c: { req: { header: (name: string) => string | undefined } }): string | undefined {
+  const value = getCookie(c as never, DEVICE);
+  return value && value.length >= 20 ? value : undefined;
+}
+
+function unlocked(c: Parameters<typeof deviceSecret>[0]): boolean {
+  const secret = deviceSecret(c);
+  const gate = getCookie(c as never, GATE);
+  return Boolean(secret && gate && gateMatches(secret, gate));
+}
+
+function profileId(c: { req: { header: (name: string) => string | undefined } }): string {
+  const raw = c.req.header("x-harbor-profile") || "";
+  return /^[a-zA-Z0-9_-]{8,80}$/.test(raw) ? raw : "";
+}
+
+type VaultState = { boxes: Map<string, VaultBox>; dirty: Set<string>; removed: Set<string> };
+
+function parseVault(input: unknown): VaultState {
+  const boxes = new Map<string, VaultBox>();
+  if (Array.isArray(input)) {
+    for (const raw of input) {
+      if (!raw || typeof raw !== "object") continue;
+      const row = raw as VaultBox;
+      if (!/^[a-zA-Z0-9_-]{8,80}$/.test(row.id || "")) continue;
+      if (typeof row.box !== "string" || row.box.length < 8 || row.box.length > 200_000) continue;
+      boxes.set(row.id, {
+        id: row.id,
+        platform: String(row.platform || ""),
+        name: typeof row.name === "string" ? row.name.slice(0, 80) : undefined,
+        status: row.status === "expired" ? "expired" : "active",
+        selected: Boolean(row.selected),
+        box: row.box,
+      });
+    }
+  }
+  return { boxes, dirty: new Set(), removed: new Set() };
+}
+
+function vaultDelta(vault: VaultState): VaultDelta | undefined {
+  if (!vault.dirty.size && !vault.removed.size) return undefined;
+  return {
+    upsert: [...vault.dirty].map((id) => vault.boxes.get(id)).filter((row): row is VaultBox => Boolean(row)),
+    remove: [...vault.removed],
+  };
+}
+
+function accountContext(c: Parameters<typeof deviceSecret>[0], platform: string, vault: VaultState, accountId?: string): AccountContext | null {
+  const secret = deviceSecret(c);
+  const profile = profileId(c);
+  if (!secret || !profile || !unlocked(c)) return null;
+  const id = accountId || [...vault.boxes.values()].find((row) => row.platform === platform && row.selected)?.id;
+  if (!id) return null;
+  return {
+    deviceHash: secret.slice(0, 12),
+    profileId: profile,
+    accountId: id,
+    load<T>() {
+      const row = vault.boxes.get(id);
+      if (!row) return null;
+      return (openBox(secret, profile, id, row.box) as T) ?? null;
+    },
+    save(data, meta) {
+      const named = meta.name || (data && typeof data === "object" && typeof (data as { name?: unknown }).name === "string" ? String((data as { name: string }).name) : undefined);
+      const sealed = sealBox(secret, profile, id, named ? { ...(data as object), name: named } : data);
+      for (const other of vault.boxes.values()) {
+        if (other.platform === platform && other.id !== id && other.selected) {
+          other.selected = false;
+          vault.dirty.add(other.id);
+        }
+      }
+      vault.boxes.set(id, {
+        id,
+        platform,
+        name: named || vault.boxes.get(id)?.name,
+        status: meta.status || "active",
+        selected: true,
+        box: sealed,
+      });
+      vault.dirty.add(id);
+    },
+    clear() {
+      vault.boxes.delete(id);
+      vault.removed.add(id);
+      vault.dirty.delete(id);
+    },
+  };
+}
+
+function publicAccounts(secret: string, profile: string, vault: VaultState) {
+  return [...vault.boxes.values()].map((row) => {
+    const data = openBox(secret, profile, row.id, row.box) as { name?: string } | null;
+    return {
+      id: row.id,
+      platform: row.platform,
+      name: data?.name || row.name,
+      status: data ? row.status : "expired",
+      selected: row.selected,
+    };
+  });
+}
+
+function safeMessage(error: unknown) {
+  const message = error instanceof Error ? error.message : "Something went wrong";
+  if (/token|bearer|ya29|refresh_token|access_token/i.test(message)) return "Sign-in didn't finish. Try again.";
+  return message.slice(0, 180);
+}
+
+app.get("/healthz", (c) => c.json({ ok: true }));
+app.get("/api/health", (c) => c.json({ ok: true }));
+
+app.get("/api/family/status", (c) => c.json({ unlocked: unlocked(c) }));
+
+app.post("/api/family/unlock", async (c) => {
+  const ip = clientKey(c);
+  const bucket = unlockTries.get(ip) || { n: 0, at: Date.now() };
+  if (Date.now() - bucket.at > 10 * 60 * 1000) {
+    bucket.n = 0;
+    bucket.at = Date.now();
+  }
+  bucket.n += 1;
+  unlockTries.set(ip, bucket);
+  if (bucket.n > 12) return c.json({ error: "Too many tries. Wait a few minutes." }, 429);
+  const body = await c.req.json().catch(() => ({} as { passcode?: string }));
+  if (!body.passcode || !passcodeOk(body.passcode)) return c.json({ error: "That passcode isn't right." }, 401);
+  let secret = deviceSecret(c);
+  if (!secret) secret = randomBytes(32).toString("base64url");
+  setCookie(c, DEVICE, secret, cookieBase(c));
+  setCookie(c, GATE, signGate(secret), cookieBase(c));
+  return c.json({ unlocked: true });
+});
+
+app.use("/api/*", async (c, next) => {
+  if (c.req.path === "/api/health" || c.req.path === "/api/family/status" || c.req.path === "/api/family/unlock") {
+    return next();
+  }
+  if (!unlocked(c)) return c.json({ locked: true, error: "passcode" }, 401);
+  return next();
+});
+
+function platformsFrom(input: unknown): PlatformId[] {
+  const requested = Array.isArray(input) ? input.map(String) : [...PLATFORMS];
+  return PLATFORMS.filter((platform) => requested.includes(platform));
+}
+
+app.post("/api/home", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { platforms?: string[]; subscriptions?: { source: PlatformId; id: string }[]; vault?: unknown };
+  const vault = parseVault(body.vault);
+  const enabled = platformsFrom(body.platforms);
+  const subs = (body.subscriptions || []).filter((item) => enabled.includes(item.source) && item.id).slice(0, 30);
+  const warnings: string[] = [];
+  const groups: VideoItem[][] = [];
+
+  const ctx = accountContext(c, "youtube", vault);
+  if (ctx && enabled.includes("youtube")) {
+    try {
+      const videos = await sources.youtube.accountSubscriptions?.(ctx);
+      if (videos?.length) groups.push(videos);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (/auth|expired|revoked|invalid_grant/i.test(message)) warnings.push("YouTube needs you to sign in again on this profile.");
+    }
+  }
+  const twitchCtx = accountContext(c, "twitch", vault);
+  if (twitchCtx && enabled.includes("twitch")) {
+    try {
+      const videos = await sources.twitch.accountSubscriptions?.(twitchCtx);
+      if (videos?.length) groups.push(videos);
+    } catch {
+      /* follows are optional */
+    }
+  }
+
+  const subResults = await Promise.all(
+    subs.map(async (sub) => {
+      const source = sources[sub.source];
+      try {
+        const page = await source.channelVideos(sub.id);
+        return page.items.slice(0, 8).map((item) => ({ ...item, channel: { ...item.channel, id: item.channel.id || sub.id } }));
+      } catch (error) {
+        warnings.push(warningFrom(error, source.label));
+        return [] as VideoItem[];
+      }
+    }),
+  );
+  for (const items of subResults) if (items.length) groups.push(items);
+
+  const trending = await Promise.all(
+    enabled.map(async (id) => {
+      try {
+        return (await sources[id].trending()).slice(0, 12);
+      } catch (error) {
+        warnings.push(warningFrom(error, sources[id].label));
+        return [] as VideoItem[];
+      }
+    }),
+  );
+  groups.push(...trending.filter((items) => items.length));
+  const items = byDate(dedupe(groups.flat())).slice(0, 80);
+  return c.json({ items, warnings: [...new Set(warnings)].slice(0, 4), vault: vaultDelta(vault) });
+});
+
+app.post("/api/search", async (c) => {
+  const body = await c.req.json().catch(() => ({} as { q?: string; platforms?: string[] }));
+  const q = (body.q || "").trim();
+  if (q.length < 2) return c.json({ items: [], warnings: [] });
+  const enabled = platformsFrom(body.platforms);
+  const warnings: string[] = [];
+  const groups = await Promise.all(
+    enabled.map(async (id) => {
+      try {
+        return (await sources[id].search(q)).items.slice(0, 12);
+      } catch (error) {
+        warnings.push(warningFrom(error, sources[id].label));
+        return [] as VideoItem[];
+      }
+    }),
+  );
+  return c.json({ items: interleave(groups).slice(0, 60), warnings: [...new Set(warnings)].slice(0, 4) });
+});
+
+app.post("/api/live", async (c) => {
+  const body = await c.req.json().catch(() => ({} as { platforms?: string[] }));
+  const enabled = platformsFrom(body.platforms);
+  const warnings: string[] = [];
+  const groups = await Promise.all(
+    enabled.map(async (id) => {
+      try {
+        return await sources[id].live();
+      } catch (error) {
+        warnings.push(warningFrom(error, sources[id].label));
+        return [] as VideoItem[];
+      }
+    }),
+  );
+  const items = dedupe(groups.flat()).sort((a, b) => (b.viewers || 0) - (a.viewers || 0));
+  return c.json({ items, warnings: [...new Set(warnings)].slice(0, 4) });
+});
+
+app.get("/api/video", async (c) => {
+  const source = sourceFor(c.req.query("source") || "");
+  const id = c.req.query("id") || "";
+  if (!source || !id) return c.json({ error: "Missing video" }, 400);
+  try {
+    return c.json(await source.video(id));
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : "Couldn't open that video" }, 502);
+  }
+});
+
+app.get("/api/channel", async (c) => {
+  const source = sourceFor(c.req.query("source") || "");
+  const id = c.req.query("id") || "";
+  if (!source || !id) return c.json({ error: "Missing channel" }, 400);
+  try {
+    const [info, page] = await Promise.all([source.channel(id), source.channelVideos(id)]);
+    return c.json({ ...info, items: page.items });
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : "Couldn't open that channel" }, 502);
+  }
+});
+
+app.get("/api/sponsorblock", async (c) => {
+  const id = c.req.query("v") || "";
+  if (!/^[a-zA-Z0-9_-]{6,}$/.test(id)) return c.json([]);
+  const categories = ["sponsor", "selfpromo", "interaction", "intro", "outro", "preview", "filler", "music_offtopic"];
+  const url = `https://sponsor.ajay.app/api/skipSegments?videoID=${id}&categories=${encodeURIComponent(JSON.stringify(categories))}`;
+  const response = await fetch(url).catch(() => null);
+  if (!response || response.status === 404) return c.json([]);
+  if (!response.ok) return c.json([]);
+  const data = (await response.json()) as { UUID: string; category: string; segment: [number, number] }[];
+  return c.json(
+    data.map((segment) => ({
+      id: segment.UUID,
+      category: segment.category,
+      start: segment.segment[0],
+      end: segment.segment[1],
+    })),
+  );
+});
+
+app.get("/api/media", async (c) => {
+  try {
+    const url = readMediaToken(c.req.query("t") || "");
+    return proxyMedia(url, c.req.header("range"));
+  } catch {
+    return c.json({ error: "That media link is no longer valid." }, 403);
+  }
+});
+
+const platformNotes = () =>
+  PLATFORMS.filter((platform) => platform !== "peertube").map((platform) => ({
+    platform,
+    note: sources[platform].accountNote,
+    session: sources[platform].sessionNote,
+  }));
+
+app.post("/api/accounts", async (c) => {
+  const secret = deviceSecret(c);
+  const profile = profileId(c);
+  const body = (await c.req.json().catch(() => ({}))) as { vault?: unknown };
+  const vault = parseVault(body.vault);
+  if (!secret || !profile) return c.json({ accounts: [], platforms: platformNotes() });
+  return c.json({ accounts: publicAccounts(secret, profile, vault), platforms: platformNotes(), vault: vaultDelta(vault) });
+});
+
+app.post("/api/accounts/:platform/start", async (c) => {
+  const source = sourceFor(c.req.param("platform"));
+  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string; vault?: unknown };
+  const vault = parseVault(body.vault);
+  const accountId = body.accountId && /^[a-zA-Z0-9_-]{8,80}$/.test(body.accountId) ? body.accountId : "";
+  const ctx = source && accountId ? accountContext(c, source.id, vault, accountId) : null;
+  if (!source?.startAuth || !ctx) return c.json({ error: "Pick a profile first." }, 400);
+  try {
+    const origin = new URL(c.req.url).origin;
+    const started = await source.startAuth(ctx, origin);
+    return c.json({ ...started, accountId, vault: vaultDelta(vault) });
+  } catch (error) {
+    return c.json({ mode: "unavailable", message: safeMessage(error), accountId });
+  }
+});
+
+app.post("/api/accounts/:platform/poll", async (c) => {
+  const source = sourceFor(c.req.param("platform"));
+  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string; vault?: unknown };
+  const vault = parseVault(body.vault);
+  const ctx = source && body.accountId ? accountContext(c, source.id, vault, body.accountId) : null;
+  if (!source?.pollAuth || !ctx) return c.json({ done: false, message: "Pick a profile first." }, 400);
+  try {
+    const result = await source.pollAuth(ctx);
+    return c.json({ ...result, vault: vaultDelta(vault) });
+  } catch (error) {
+    return c.json({ done: false, message: safeMessage(error) });
+  }
+});
+
+app.post("/api/accounts/:platform/logout", async (c) => {
+  const source = sourceFor(c.req.param("platform"));
+  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string; vault?: unknown };
+  const vault = parseVault(body.vault);
+  const ctx = source && body.accountId ? accountContext(c, source.id, vault, body.accountId) : null;
+  if (!source?.logout || !ctx) return c.json({ ok: true });
+  await source.logout(ctx);
+  return c.json({ ok: true, vault: vaultDelta(vault) });
+});
+
+app.post("/api/accounts/:platform/watch", async (c) => {
+  const source = sourceFor(c.req.param("platform"));
+  const body = (await c.req.json().catch(() => ({}))) as { videoId?: string; position?: number; vault?: unknown };
+  const vault = parseVault(body.vault);
+  const ctx = source ? accountContext(c, source.id, vault) : null;
+  if (!source?.reportWatch || !ctx) return c.json({ result: "unsupported" });
+  if (!body.videoId) return c.json({ result: "unsupported" });
+  const result = await source.reportWatch(ctx, body.videoId, Number(body.position) || 0);
+  if (result === "expired") return c.json({ reauth: true, platform: source.id, result, vault: vaultDelta(vault) }, 401);
+  return c.json({ result, vault: vaultDelta(vault) });
+});
+
+const kickHandoff = new Map<string, { exp: number; device: string; box: VaultBox }>();
+
+app.get("/api/accounts/kick/callback", async (c) => {
+  const state = c.req.query("state") || "";
+  const code = c.req.query("code") || "";
+  const secret = deviceSecret(c);
+  const pending = kickPending(state);
+  if (!secret || !pending || !code) return c.redirect("/settings?kick=retry");
+  const { profileId: profile, accountId } = pending;
+  const vault = parseVault([]);
+  const ctx: AccountContext = {
+    deviceHash: secret.slice(0, 12),
+    profileId: profile,
+    accountId,
+    load() {
+      return null;
+    },
+    save(data, meta) {
+      const named = meta.name;
+      const sealed = sealBox(secret, profile, accountId, named ? { ...(data as object), name: named } : data);
+      vault.boxes.set(accountId, { id: accountId, platform: "kick", name: named, status: meta.status || "active", selected: true, box: sealed });
+      vault.dirty.add(accountId);
+    },
+    clear() {
+      vault.removed.add(accountId);
+    },
+  };
+  try {
+    await finishKickLogin(state, code, ctx);
+    const box = vault.boxes.get(accountId);
+    if (!box) return c.redirect("/settings?kick=retry");
+    const ticket = randomBytes(18).toString("base64url");
+    kickHandoff.set(ticket, { exp: Date.now() + 2 * 60 * 1000, device: secret, box });
+    return c.redirect(`/settings?kick=${encodeURIComponent(ticket)}`);
+  } catch {
+    return c.redirect("/settings?kick=retry");
+  }
+});
+
+app.post("/api/accounts/kick/claim", async (c) => {
+  const secret = deviceSecret(c);
+  const body = (await c.req.json().catch(() => ({}))) as { ticket?: string };
+  const row = body.ticket ? kickHandoff.get(body.ticket) : undefined;
+  if (!secret || !row || row.device !== secret || row.exp < Date.now()) return c.json({ error: "That Kick sign-in expired. Try again." }, 404);
+  kickHandoff.delete(body.ticket || "");
+  return c.json({ vault: { upsert: [row.box], remove: [] } });
+});
+
+app.post("/api/sync", async (c) => {
+  const payload = await c.req.json().catch(() => null);
+  const text = JSON.stringify(payload || {});
+  if (text.length > 1_500_000) return c.json({ error: "That backup is too big." }, 413);
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "";
+  const bytes = randomBytes(8);
+  for (const byte of bytes) code += alphabet[byte % alphabet.length];
+  saveSync(code, payload);
+  return c.json({ code, expiresIn: 15 * 60 });
+});
+
+app.post("/api/sync/claim", async (c) => {
+  const body = await c.req.json().catch(() => ({} as { code?: string }));
+  const code = (body.code || "").trim().toUpperCase();
+  const payload = takeSync(code);
+  if (!payload) return c.json({ error: "That code has expired or was already used." }, 404);
+  return c.json({ payload });
+});
+
+const dist = path.resolve("dist");
+const indexHtml = path.join(dist, "index.html");
+app.use("/*", async (c, next) => {
+  if (c.req.path.startsWith("/api/") || c.req.path === "/healthz") return next();
+  const filePath = path.normalize(path.join(dist, c.req.path));
+  if (filePath.startsWith(dist) && existsSync(filePath) && !filePath.endsWith(".html") && c.req.path !== "/") {
+    const data = readFileSync(filePath);
+    const ext = path.extname(filePath);
+    const type = ext === ".js" ? "text/javascript" : ext === ".css" ? "text/css" : ext === ".svg" ? "image/svg+xml" : ext === ".png" ? "image/png" : ext === ".webmanifest" ? "application/manifest+json" : "application/octet-stream";
+    return c.body(data, 200, { "Content-Type": type, "Cache-Control": "public, max-age=3600" });
+  }
+  if (!existsSync(indexHtml)) return c.text("Harbor is still building. Run npm run build.", 503);
+  return c.html(readFileSync(indexHtml, "utf8"));
+});
+
+const port = Number(process.env.PORT || 8787);
+serve({ fetch: app.fetch, port, hostname: "0.0.0.0" }, () => {
+  console.log(`Harbor listening on ${port}`);
+});

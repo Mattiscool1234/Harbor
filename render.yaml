@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: harbor
+    runtime: node
+    plan: free
+    buildCommand: npm install && python3 scripts/make-icons.py && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: FAMILY_PASSCODE
+        sync: false
+      - key: SESSION_PEPPER
+        generateValue: true
+      - key: NODE_VERSION
+        value: "22"
+      - key: TWITCH_CLIENT_ID
+        sync: false
+      - key: TWITCH_CLIENT_SECRET
+        sync: false
+      - key: KICK_CLIENT_ID
+        sync: false
+      - key: KICK_CLIENT_SECRET
+        sync: false
+      - key: KICK_REDIRECT_URI
+        sync: false

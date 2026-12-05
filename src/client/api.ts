@@ -1,0 +1,81 @@
+import type { AccountStatus, AuthStart, ChannelInfo, FeedResponse, PlatformAccountInfo, SponsorSegment, VideoDetails, VideoItem } from "../shared/types";
+import type { VaultDelta } from "../shared/vault";
+import { applyVaultDelta, loadVault } from "./vault";
+
+export class ApiError extends Error {
+  locked = false;
+  reauth = false;
+  platform?: string;
+  offline = false;
+}
+
+let profileHeader = "";
+export function setProfileHeader(id: string) {
+  profileHeader = id;
+}
+
+async function request<T>(path: string, body?: unknown, opts?: { vault?: boolean }): Promise<T> {
+  const payload = body && typeof body === "object" ? { ...(body as object) } : {};
+  if (opts?.vault && profileHeader) {
+    (payload as { vault?: unknown }).vault = await loadVault(profileHeader);
+  }
+  const method = body === undefined && !opts?.vault ? "GET" : "POST";
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        ...(profileHeader ? { "X-Harbor-Profile": profileHeader } : {}),
+      },
+      body: method === "GET" ? undefined : JSON.stringify(opts?.vault || body !== undefined ? payload : body),
+    });
+  } catch {
+    const error = new ApiError("Offline");
+    error.offline = true;
+    throw error;
+  }
+  const data = await response.json().catch(() => ({}));
+  if (profileHeader && data?.vault) await applyVaultDelta(profileHeader, data.vault as VaultDelta);
+  if (response.status === 401 && (data.locked || data.error === "passcode")) {
+    const error = new ApiError("Passcode needed");
+    error.locked = true;
+    if (navigator.onLine) window.dispatchEvent(new Event("harbor-locked"));
+    throw error;
+  }
+  if (response.status === 401 && data.reauth) {
+    const error = new ApiError("Sign in again");
+    error.reauth = true;
+    error.platform = data.platform;
+    window.dispatchEvent(new CustomEvent("harbor-reauth", { detail: data.platform }));
+    throw error;
+  }
+  if (!response.ok) throw new ApiError(data.error || data.message || "Request failed");
+  return data as T;
+}
+
+export const api = {
+  health: () => fetch("/healthz", { cache: "no-store" }),
+  status: () => request<{ unlocked: boolean }>("/api/family/status"),
+  unlock: (passcode: string) => request<{ unlocked: boolean }>("/api/family/unlock", { passcode }),
+  home: (platforms: string[], subscriptions: { source: string; id: string }[]) =>
+    request<FeedResponse>("/api/home", { platforms, subscriptions }, { vault: true }),
+  search: (q: string, platforms: string[]) => request<FeedResponse>("/api/search", { q, platforms }),
+  live: (platforms: string[]) => request<FeedResponse>("/api/live", { platforms }),
+  video: (source: string, id: string) => request<VideoDetails>(`/api/video?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`),
+  channel: (source: string, id: string) =>
+    request<ChannelInfo & { items: VideoItem[]; error?: string }>(`/api/channel?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`),
+  segments: (videoId: string) => request<SponsorSegment[]>(`/api/sponsorblock?v=${encodeURIComponent(videoId)}`),
+  accounts: () => request<{ accounts: AccountStatus[]; platforms: PlatformAccountInfo[] }>("/api/accounts", {}, { vault: true }),
+  startAuth: (platform: string, accountId: string) =>
+    request<AuthStart>(`/api/accounts/${platform}/start`, { accountId }, { vault: true }),
+  pollAuth: (platform: string, accountId: string) =>
+    request<{ done: boolean; name?: string; message: string }>(`/api/accounts/${platform}/poll`, { accountId }, { vault: true }),
+  logout: (platform: string, accountId: string) => request(`/api/accounts/${platform}/logout`, { accountId }, { vault: true }),
+  watchPing: (platform: string, videoId: string, position: number) =>
+    request(`/api/accounts/${platform}/watch`, { videoId, position }, { vault: true }),
+  claimKick: (ticket: string) => request<{ vault?: VaultDelta }>("/api/accounts/kick/claim", { ticket }),
+  syncCreate: (payload: unknown) => request<{ code: string }>("/api/sync", payload),
+  syncClaim: (code: string) => request<{ payload: unknown }>("/api/sync/claim", { code }),
+};
