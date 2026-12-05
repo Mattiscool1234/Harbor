@@ -217,6 +217,7 @@ export const youtube: SourceModule = {
       viewCount: typeof data.views === "number" ? data.views : undefined,
       viewText: formatViews(typeof data.views === "number" ? data.views : undefined),
       live: Boolean(data.livestream),
+      streamStartedAt: data.livestream ? (typeof data.uploaded === "number" ? new Date(data.uploaded).toISOString() : undefined) : undefined,
       channel: channelRef(uploaderUrl.split("/").pop(), String(data.uploader || "YouTube"), data.uploaderAvatar ? String(data.uploaderAvatar) : undefined),
       related,
       ...chosen,
@@ -281,7 +282,6 @@ export const youtube: SourceModule = {
     const signIn = yt.session.signIn().then(() => {
       const credentials = yt.session.oauth.oauth2_tokens;
       if (!credentials) throw new Error("YouTube didn't return a session");
-      ctx.save(credentials, { status: "active" });
       return credentials;
     });
     rememberPending(ctx, { yt, signIn });
@@ -296,10 +296,9 @@ export const youtube: SourceModule = {
   async pollAuth(ctx) {
     const pending = takePending(ctx);
     if (!pending) {
-      const saved = ctx.load<{ access_token?: string }>();
-      return saved?.access_token
-        ? { done: true, message: "Signed in to YouTube." }
-        : { done: false, message: "Start sign-in again." };
+      const saved = ctx.load<{ access_token?: string; name?: string }>();
+      if (!saved?.access_token) return { done: false, message: "Start sign-in again." };
+      return { done: true, name: saved.name, message: saved.name ? `Signed in as ${saved.name}.` : "Signed in to YouTube." };
     }
     const done = await Promise.race([
       pending.signIn.then(() => true).catch(() => false),
@@ -309,8 +308,17 @@ export const youtube: SourceModule = {
       rememberPending(ctx, pending);
       return { done: false, message: "Waiting for you to approve the code." };
     }
-    const name = await youtubeName(pending.yt).catch(() => undefined);
-    if (name) ctx.save(pending.yt.session.oauth.oauth2_tokens, { name, status: "active" });
+    const credentials = pending.yt.session.oauth.oauth2_tokens;
+    if (!credentials?.access_token) {
+      pendingAuth.delete(keyOf(ctx));
+      return { done: false, message: "YouTube didn't return a session. Start sign-in again." };
+    }
+    const name = await Promise.race([
+      youtubeName(pending.yt).catch(() => undefined),
+      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 4000)),
+    ]);
+    ctx.save({ ...credentials, name }, { name, status: "active" });
+    pendingAuth.delete(keyOf(ctx));
     return { done: true, name, message: name ? `Signed in as ${name}.` : "Signed in to YouTube." };
   },
   async logout(ctx) {
@@ -680,7 +688,11 @@ export async function youtubePublicPlaylist(id: string): Promise<{ name: string;
 }
 
 async function youtubeName(yt: Innertube): Promise<string | undefined> {
-  const account = (await yt.account.getInfo()) as unknown as { contents?: { title?: { text?: string } } | null };
-  const title = account.contents?.title?.text;
+  const account = (await yt.account.getInfo()) as unknown as {
+    contents?: { title?: { text?: string } } | null;
+    name?: string;
+    channel?: { metadata?: { title?: string } };
+  };
+  const title = account.contents?.title?.text || account.name || account.channel?.metadata?.title;
   return title || undefined;
 }

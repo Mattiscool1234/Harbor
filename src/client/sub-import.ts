@@ -49,6 +49,37 @@ export function exportSubscriptions(channels: ChannelRef[]): string {
   );
 }
 
+/** A pasted link or a bare channel name for one site. */
+export function channelFromInput(platform: PlatformId, raw: string): ChannelRef | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const asUrl = /^https?:\/\//i.test(text) || text.includes(".") ? (text.includes("://") ? text : `https://${text}`) : "";
+  if (asUrl) {
+    const parsed = channelFromUrl(asUrl, "Channel");
+    if (parsed?.source === platform) return parsed;
+    if (platform === "peertube") return peerFromUrl(asUrl, "Channel");
+    return null;
+  }
+  const bare = text.replace(/^@/, "");
+  if (!/^[\w.-]{2,80}$/.test(bare)) return null;
+  if (platform === "youtube") {
+    const handle = text.startsWith("@") ? text : `@${bare}`;
+    return { source: "youtube", id: handle, name: handle, handle };
+  }
+  if (platform === "rumble") return { source: "rumble", id: `c/${bare}`, name: bare };
+  if (platform === "twitch") {
+    const login = bare.toLowerCase();
+    if (!/^[a-z0-9_]{3,25}$/.test(login)) return null;
+    return { source: "twitch", id: login, name: login, handle: login };
+  }
+  if (platform === "kick") {
+    const slug = bare.toLowerCase();
+    if (!/^[a-z0-9_-]{2,40}$/.test(slug)) return null;
+    return { source: "kick", id: slug, name: slug, handle: slug };
+  }
+  return null;
+}
+
 export function channelKey(channel: { source: string; id: string }) {
   return `${channel.source}:${channel.id.toLowerCase()}`;
 }

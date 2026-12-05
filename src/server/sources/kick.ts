@@ -171,6 +171,7 @@ export const kick: SourceModule = {
         hlsUrl: blocked ? undefined : playback,
         hlsProxyUrl: blocked || !playback ? undefined : signMedia(playback),
         related: (await this.channelVideos(slug)).items.slice(0, 8),
+        streamStartedAt: item.publishedAt,
         embed: { provider: "kick", kind: "live", id: slug },
         playbackBlocked: blocked || undefined,
         warning: blocked

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import QRCode from "qrcode";
 import type { AccountStatus, AuthStart, ChannelInfo, ChannelRef, CommentItem, HarborPlaylist, HistoryEntry, LibraryBackup, PlatformId, PlaylistVideo, UserSettings, VideoDetails, VideoItem } from "../shared/types";
@@ -39,13 +39,13 @@ import {
 } from "./library";
 import { Glyph, PlatformIcon } from "./icons";
 import { ChecklistSheet, MoreMenu } from "./menus";
-import { exportSubscriptions } from "./sub-import";
 import { PullRefresh } from "./pull-refresh";
 import { ImportPlaylists } from "./playlist-panel";
 import { FilterBar } from "./filters";
 import { loginPeerTube, SignInSheet, type OAuthFlags, type SignPhase } from "./sign-in";
 import { ImportSubscriptions } from "./import-panel";
 import { freshKeys, loadPlayerChoice, loadTabFilter, markSeen, passesFeedFilters, primeSeen, savePlayerChoice, saveTabFilter, updateAppBadge, type FilterTab, type TabFilter } from "./feed";
+import { loadLiveMarks, matchLiveMark, resumeOffsetSec, saveLiveMark } from "./live-resume";
 import { EmbedFrame, Player } from "./player";
 import { enablePush, iosNeedsHomeScreen, syncPush } from "./push";
 import { askToKeep, cancelDownload, deleteDownload, downloadChoices, listDownloads, openLocal, pauseDownload, resumeDownload, saveToDevice, startDownload, storageReport, subscribeDownloads, type DownloadItem } from "./downloads";
@@ -507,22 +507,19 @@ function TabBar() {
   );
 }
 
-function Header({ title, back }: { title: string; back?: boolean }) {
+function Header({ title, back, backTo }: { title: string; back?: boolean; backTo?: string }) {
   const navigate = useNavigate();
   const { profile, openSwitcher } = useLibrary();
   const idx = (window.history.state && window.history.state.idx) || 0;
   return (
     <div className="topbar">
       {back && (
-        <button className="icon-btn back-btn" type="button" onClick={() => (idx > 0 ? navigate(-1) : navigate("/"))} aria-label="Back">
+        <button className="icon-btn back-btn" type="button" onClick={() => (backTo ? navigate(backTo) : idx > 0 ? navigate(-1) : navigate("/"))} aria-label="Back">
           ‹ Back
         </button>
       )}
       <h1>{title}</h1>
       <div className="topbar-actions">
-        <Link className="icon-btn accounts-link" to="/settings#accounts" aria-label="Accounts">
-          <Glyph name="settings" /> Accounts
-        </Link>
         <button className="avatar-inline mobile-only" type="button" aria-label={`Switch from ${profile.name}`} onClick={openSwitcher}>
           <span className="swatch" style={{ background: profile.color, width: 32, height: 32, fontSize: 14 }}>{profile.name.slice(0, 1)}</span>
         </button>
@@ -546,11 +543,36 @@ function Chips({ value, onChange }: { value: PlatformId | "all"; onChange: (valu
   );
 }
 
-function Cards({ items, fresh }: { items: VideoItem[]; fresh?: Set<string> }) {
+function SkeletonCards() {
+  return (
+    <div className="cards" aria-hidden="true">
+      {[0, 1, 2].map((item) => (
+        <div className="card" key={item}>
+          <div className="thumb skeleton" />
+          <div className="meta">
+            <div className="skeleton sk-line" />
+            <div className="skeleton sk-line short" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function EmptyState({ title, action }: { title: string; action?: ReactNode }) {
+  return (
+    <div className="empty-state">
+      <p>{title}</p>
+      {action}
+    </div>
+  );
+}
+
+function Cards({ items, fresh, empty }: { items: VideoItem[]; fresh?: Set<string>; empty?: string }) {
   const { history, openPlaylistMenu } = useLibrary();
   const hold = useRef(0);
   const held = useRef(false);
-  if (!items.length) return <p className="empty">Nothing here yet.</p>;
+  if (!items.length) return <EmptyState title={empty || "Nothing here yet."} />;
   return (
     <div className="cards">
       {items.map((item) => {
@@ -617,6 +639,7 @@ function Home() {
   const [warnings, setWarnings] = useState<string[]>([]);
   const [searchItems, setSearchItems] = useState<VideoItem[]>([]);
   const [searchWarnings, setSearchWarnings] = useState<string[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
   const [filter, setFilter] = useTabFilter("home");
   const [seenTick, setSeenTick] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -650,14 +673,16 @@ function Home() {
     if (!searching) {
       setSearchItems([]);
       setSearchWarnings([]);
+      setSearchLoading(false);
       return;
     }
+    setSearchLoading(true);
     const handle = window.setTimeout(() => {
       const selected = filter.platforms.length ? filter.platforms : enabledPlatforms(settings);
       api.search(q.trim(), selected).then((data) => {
         setSearchItems(data.items);
         setSearchWarnings(data.warnings || []);
-      }).catch(() => undefined);
+      }).catch(() => undefined).finally(() => setSearchLoading(false));
     }, 250);
     return () => window.clearTimeout(handle);
   }, [q, searching, filter.platforms, platforms]);
@@ -698,7 +723,7 @@ function Home() {
         </>
       )}
       {(searching ? searchWarnings : warnings).map((warning) => <p className="warning" key={warning}>{warning}</p>)}
-      {!searching && loading && !items.length ? <p className="empty">Gathering videos…</p> : <Cards items={visible} fresh={fresh} />}
+      {searching && searchLoading && !searchItems.length ? <SkeletonCards /> : !searching && loading && !items.length ? <SkeletonCards /> : <Cards items={visible} fresh={fresh} empty={searching ? "No matches." : "Nothing in the feed yet."} />}
     </>
   );
 }
@@ -720,13 +745,15 @@ function Live() {
   const { settings } = useLibrary();
   const [items, setItems] = useState<VideoItem[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<PlatformId | "all">("all");
   const platforms = enabledPlatforms(settings).join(",");
   useEffect(() => {
+    setLoading(true);
     api.live(enabledPlatforms(settings)).then((data) => {
       setItems(data.items);
       setWarnings(data.warnings || []);
-    }).catch(() => undefined);
+    }).catch(() => undefined).finally(() => setLoading(false));
   }, [platforms]);
   const visible = items.filter((item) => filter === "all" || item.source === filter);
   return (
@@ -734,7 +761,7 @@ function Live() {
       <Header title="Live" />
       <Chips value={filter} onChange={setFilter} />
       {warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
-      <Cards items={visible} />
+      {loading && !items.length ? <SkeletonCards /> : <Cards items={visible} empty="Nothing is live right now." />}
     </>
   );
 }
@@ -789,15 +816,9 @@ function SubscriptionsPage() {
       <PullRefresh onRefresh={reload} />
       <FilterBar value={filter} onChange={setFilter} />
       {warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
-      {!loading && subs.length === 0 && items.length === 0 && (
-        <section className="panel stack">
-          <p style={{ margin: 0 }}>Sign in to see your subscriptions.</p>
-          <Link className="primary" to="/settings#accounts" style={{ alignSelf: "flex-start" }}>Sign in to platforms</Link>
-          <p className="subline">You can also subscribe without signing in. Those follows stay on this device and show up here.</p>
-          <ImportSubscriptions existing={subs} onAdd={updateSubs} onToast={showToast} showExport={false} />
-        </section>
-      )}
-      {loading && !items.length ? <p className="empty">Gathering videos…</p> : <Cards items={visible} fresh={fresh} />}
+      {!loading && subs.length === 0 && items.length === 0 ? (
+        <EmptyState title="No channels yet." action={<Link className="ios-row" to="/library?tab=subscriptions">Import channels</Link>} />
+      ) : loading && !items.length ? <SkeletonCards /> : <Cards items={visible} fresh={fresh} empty="No videos from the channels you follow." />}
     </>
   );
 }
@@ -869,7 +890,19 @@ function WatchPage() {
     }
   }, [details, lib.profile.id, lib.playlists, playlistId, navigate]);
   const target = details ? details.embed || routeEmbed(source, videoId) : null;
+  const liveMarks = loadLiveMarks(lib.profile.id);
+  const liveHold = details?.live ? matchLiveMark(liveMarks, details) : undefined;
+  const resumed = details && !details.live ? resumeOffsetSec(liveMarks, lib.history, details) : 0;
   const startAt = findHistory(lib.history, source, videoId);
+  useEffect(() => {
+    if (!details || details.live || resumed <= 8) return;
+    const existing = findHistory(loadHistory(lib.profile.id), details.source, details.id);
+    if (existing && existing.positionSec > 8) return;
+    const next = entryFromVideo(details, resumed, false);
+    const items = loadHistory(lib.profile.id).filter((item) => !(item.source === next.source && item.id === next.id));
+    items.unshift(next);
+    lib.updateHistory(items);
+  }, [details?.id, details?.live, resumed]);
   const saved = lib.later.some((item) => item.source === source && item.id === videoId);
   useEffect(() => {
     if (mode !== "embed" || !details) return;
@@ -904,11 +937,45 @@ function WatchPage() {
       {details && (
         <div className={`watch-layout ${theater ? "theater" : ""}`}>
           {mode === "embed" && target ? (
-            <EmbedFrame title={details.title} src={embedFrameSrc(target, location.hostname)} seekTo={seek} />
+            <EmbedFrame title={details.title} src={embedFrameSrc(target, location.hostname)} seekTo={seek} onTime={details.live ? (seconds) => {
+              const started = details.streamStartedAt || details.publishedAt;
+              if (!started) return;
+              saveLiveMark(lib.profile.id, {
+                source: details.source,
+                liveId: details.id,
+                startedAt: started,
+                offsetSec: seconds,
+                title: details.title,
+                thumbnail: details.thumbnail,
+                channelId: details.channel.id,
+                channelName: details.channel.name,
+                updatedAt: new Date().toISOString(),
+              });
+            } : undefined} />
           ) : (
             <Player
               details={details}
-              startAt={startAt && !startAt.completed ? startAt.positionSec : 0}
+              startAt={details.live ? 0 : resumed || (startAt && !startAt.completed ? startAt.positionSec : 0)}
+              liveOffset={details.live ? liveHold?.offsetSec || 0 : 0}
+              onLiveOffset={(offsetSec) => {
+                const started = details.streamStartedAt || details.publishedAt;
+                if (!started) return;
+                saveLiveMark(lib.profile.id, {
+                  source: details.source,
+                  liveId: details.id,
+                  startedAt: started,
+                  offsetSec,
+                  title: details.title,
+                  thumbnail: details.thumbnail,
+                  channelId: details.channel.id,
+                  channelName: details.channel.name,
+                  updatedAt: new Date().toISOString(),
+                });
+                const next = entryFromVideo(details, offsetSec, false);
+                const items = loadHistory(lib.profile.id).filter((item) => !(item.source === next.source && item.id === next.id));
+                items.unshift(next);
+                lib.updateHistory(items);
+              }}
               skipSeconds={lib.settings.skipSeconds}
               sponsorModes={lib.settings.sponsor}
               theater={theater}
@@ -932,38 +999,29 @@ function WatchPage() {
               ))}
             </ol>
           )}
-          {target && details.source !== "rumble" && (
-            <div className="player-tools">
-              <button className="ghost" type="button" onClick={() => chooseMode(mode === "embed" ? "direct" : "embed")}>
-                {mode === "embed" ? "Try direct" : "Use embedded player"}
-              </button>
-              {mode === "embed" && <p className="embed-note">SponsorBlock doesn't apply inside the embedded player.</p>}
-            </div>
-          )}
+          {mode === "embed" && <p className="embed-note">SponsorBlock doesn't apply inside the embedded player.</p>}
           <div className="watch-copy">
             {details.warning && <p className="warning">{details.warning}</p>}
             <h2 style={{ margin: "8px 0" }}>{details.title}</h2>
-            <div className="spread">
+            <div className="spread watch-actions">
               <Link className="row" to={`/channel/${details.source}/${encodeURIComponent(details.channel.id)}`}>
                 <span className={`badge ${details.source}`} style={{ position: "static" }}>{PLATFORM_LABEL[details.source]}</span>
                 <strong>{details.channel.name}</strong>
               </Link>
-              <div className="row">
-                <FollowControls channel={details.channel} />
-                <button
-                  className="ghost"
-                  type="button"
-                  onClick={() => {
-                    const entry = entryFromVideo(details);
-                    lib.updateLater(saved ? lib.later.filter((item) => !(item.source === details.source && item.id === details.id)) : [entry, ...lib.later]);
-                  }}
-                >
-                  {saved ? "Saved" : "Watch later"}
-                </button>
-                <button className="ghost" type="button" onClick={() => shareCurrent(details, lib.showToast)}>Share</button>
-                <button className="ghost" type="button" onClick={() => lib.openPlaylistMenu(videoToPlaylist(details))}>Add to playlist</button>
-              </div>
+              <FollowControls channel={details.channel} />
             </div>
+            <MoreMenu
+              label="Actions"
+              items={[
+                { id: "later", label: saved ? "Remove from Watch later" : "Watch later", onSelect: () => {
+                  const entry = entryFromVideo(details);
+                  lib.updateLater(saved ? lib.later.filter((item) => !(item.source === details.source && item.id === details.id)) : [entry, ...lib.later]);
+                } },
+                { id: "share", label: "Share", onSelect: () => { void shareCurrent(details, lib.showToast); } },
+                { id: "playlist", label: "Add to playlist", onSelect: () => lib.openPlaylistMenu(videoToPlaylist(details)) },
+                ...(target && details.source !== "rumble" ? [{ id: "player", label: mode === "embed" ? "Try direct player" : "Use embedded player", onSelect: () => chooseMode(mode === "embed" ? "direct" : "embed") }] : []),
+              ]}
+            />
             <DownloadBar details={details} profileId={lib.profile.id} onMessage={lib.showToast} />
             {details.description && <RichText text={details.description.slice(0, 8000)} onSeek={seekTo} />}
             {comments.length > 0 && (
@@ -984,7 +1042,6 @@ function WatchPage() {
           </div>
         </div>
       )}
-      <button className="text-btn" type="button" onClick={() => navigate("/")}>Home</button>
     </>
   );
 }
@@ -1050,12 +1107,13 @@ function FollowControls({ channel }: { channel: ChannelRef }) {
       </button>
       {current && (
         <button
-          className={current.notify === false ? "ghost" : "primary"}
+          className="icon-btn"
           type="button"
+          aria-label={current.notify === false ? "Turn the bell on" : "Turn the bell off"}
           aria-pressed={current.notify !== false}
           onClick={() => lib.updateSubs(lib.subs.map((item) => item.source === channel.source && item.id === channel.id ? { ...item, notify: item.notify === false } : item))}
         >
-          {current.notify === false ? "Bell off" : "Bell on"}
+          <Glyph name="bell" />
         </button>
       )}
     </>
@@ -1069,6 +1127,16 @@ const SIGN_IN_LINE: Record<PlatformId, string> = {
   kick: "Sign in so Harbor knows your Kick account. Follows and watches stay on this device.",
   peertube: "Each PeerTube site has its own login. Follows you add stay on this device.",
 };
+
+function accountStatusText(site: PlatformId, accounts: AccountStatus[], subs: ChannelRef[]) {
+  const rows = accounts.filter((account) => account.platform === site);
+  const active = rows.find((account) => account.selected) || rows[0];
+  const followed = subs.filter((item) => item.source === site).length;
+  if (active?.status === "expired") return "Sign in again";
+  if (active) return active.name ? `Signed in as ${active.name}` : "Signed in";
+  if (followed) return followed === 1 ? "1 channel on this device" : `${followed} channels on this device`;
+  return "Not signed in";
+}
 
 function AccountsPanel({
   accounts,
@@ -1086,9 +1154,9 @@ function AccountsPanel({
   onSignIn,
   onSignOut,
   onUse,
-  onImport,
   onPeerTube,
-  onToast,
+  onFollow,
+  onNotify,
 }: {
   accounts: AccountStatus[];
   auth: AuthStart | null;
@@ -1105,78 +1173,27 @@ function AccountsPanel({
   onSignIn: (platform: PlatformId, method: "oauth" | "device") => void;
   onSignOut: (account: AccountStatus) => void;
   onUse: (account: AccountStatus) => void;
-  onImport: (channels: ChannelRef[]) => void;
   onPeerTube: (input: { origin: string; username: string; password: string }) => Promise<void>;
-  onToast: (text: string) => void;
+  onFollow: (channel: ChannelRef) => void;
+  onNotify: (platform: PlatformId) => void;
 }) {
-  const canSignIn = new Set<PlatformId>(["youtube", "twitch", "kick", "peertube"]);
-  const [openSite, setOpenSite] = useState<PlatformId | null>(null);
-  const [importSite, setImportSite] = useState<PlatformId | null>(null);
-  function exportSubs() {
-    const blob = new Blob([exportSubscriptions(existingSubs)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "harbor-subscriptions.json";
-    link.click();
-    URL.revokeObjectURL(url);
-  }
+  const sheetRows = sheet ? accounts.filter((account) => account.platform === sheet) : [];
+  const active = sheetRows.find((account) => account.selected) || sheetRows[0];
+  const signedIn = Boolean(active && active.status !== "expired");
   return (
-    <section className="panel stack" id="accounts">
-      <h2 className="accounts-title">Accounts</h2>
-      <p className="subline">Tap a site to sign in, import, or turn on notices.</p>
-      {PLATFORMS.map((site) => {
-        const rows = accounts.filter((account) => account.platform === site);
-        const active = rows.find((account) => account.selected) || rows[0];
-        const expired = active?.status === "expired";
-        const signedIn = Boolean(active && !expired);
-        const open = openSite === site;
-        return (
-          <div className="stack" key={site}>
-            <button
-              className="disclosure"
-              type="button"
-              aria-expanded={open}
-              onClick={() => setOpenSite(open ? null : site)}
-            >
-              <span className="row"><PlatformIcon id={site} />{PLATFORM_LABEL[site]}</span>
-              <span className="subline">{expired ? "Sign in again" : signedIn ? `Signed in${active?.name ? ` as ${active.name}` : ""}` : "Not signed in"}</span>
+    <section id="accounts">
+      <ul className="ios-group">
+        {PLATFORMS.map((site) => (
+          <li key={site}>
+            <button className="ios-row" type="button" onClick={() => onOpenSheet(site)}>
+              <PlatformIcon id={site} />
+              <span>{PLATFORM_LABEL[site]}</span>
+              <span className="subline">{accountStatusText(site, accounts, existingSubs)}</span>
+              <span className="chev" aria-hidden="true">›</span>
             </button>
-            {open && (
-              <div className="stack">
-                <p className="subline">{SIGN_IN_LINE[site]}{signedIn && active?.name ? ` Signed in as ${active.name}.` : ""}</p>
-                <div className="row">
-                  {!signedIn && (
-                    <button className="primary account-cta" type="button" onClick={() => onOpenSheet(site)}>{expired ? "Sign in again" : "Sign in"}</button>
-                  )}
-                  {canSignIn.has(site) && signedIn && active && (
-                    <button className="primary" type="button" onClick={() => onSignOut(active)}>Sign out</button>
-                  )}
-                  <MoreMenu
-                    items={[
-                      { id: "import", label: "Import", onSelect: () => setImportSite(site) },
-                      { id: "export", label: "Export", onSelect: exportSubs },
-                      { id: "notify", label: "Notifications", onSelect: () => { void enablePush(existingSubs.filter((item) => item.source === site)).then(onToast); } },
-                      ...(canSignIn.has(site) && rows.length > 1 ? [{ id: "switch", label: "Switch account", onSelect: () => onSwitch(switchFor === site ? null : site) }] : []),
-                      ...(canSignIn.has(site) && signedIn ? [{ id: "add", label: "Add another account", onSelect: () => onOpenSheet(site) }] : []),
-                    ]}
-                  />
-                </div>
-                {switchFor === site && (
-                  <div className="stack">
-                    {rows.map((account) => (
-                      <button key={account.id} className="ghost menu-item" type="button" onClick={() => onUse(account)}>
-                        {account.selected ? "In use · " : "Use · "}{account.name || "Signed in"}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {importSite === site && <ImportSubscriptions existing={existingSubs} onAdd={onImport} onToast={onToast} platform={site} bare />}
-              </div>
-            )}
-          </div>
-        );
-      })}
+          </li>
+        ))}
+      </ul>
       {sheet && (
         <SignInSheet
           platform={sheet}
@@ -1189,12 +1206,21 @@ function AccountsPanel({
           onDevice={() => onSignIn(sheet, "device")}
           onOAuth={() => onSignIn(sheet, "oauth")}
           onPeerTube={onPeerTube}
-          onImport={() => {
-            onCloseSheet();
-            setImportSite(sheet);
-            setOpenSite(sheet);
-          }}
+          onFollow={onFollow}
+          onNotify={() => onNotify(sheet)}
+          onSignOut={signedIn && active ? () => onSignOut(active) : undefined}
         />
+      )}
+      {sheet && switchFor === sheet && sheetRows.length > 1 && (
+        <div className="sheet-backdrop" onClick={() => onSwitch(null)}>
+          <div className="sheet stack" role="dialog" aria-label="Switch account" onClick={(event) => event.stopPropagation()}>
+            {sheetRows.map((account) => (
+              <button key={account.id} className="ios-row" type="button" onClick={() => onUse(account)}>
+                {account.selected ? "In use · " : ""}{account.name || "Signed in"}
+              </button>
+            ))}
+          </div>
+        </div>
       )}
     </section>
   );
@@ -1380,75 +1406,114 @@ function libraryTabOf(value: string | null): LibraryTab | null {
 }
 
 function LibraryPage() {
-  const [params, setParams] = useSearchParams();
-  const requested = libraryTabOf(params.get("tab"));
-  const remembered = libraryTabOf(typeof localStorage !== "undefined" ? localStorage.getItem("harbor.libraryTab") : null);
-  const tab = requested || remembered || "history";
-  useEffect(() => {
-    localStorage.setItem("harbor.libraryTab", tab);
-    if (params.get("tab") !== tab) {
-      const next = new URLSearchParams(params);
-      next.set("tab", tab);
-      setParams(next, { replace: true });
-    }
-  }, [tab, params, setParams]);
+  const [params] = useSearchParams();
+  const tab = params.get("tab");
+  const section = params.get("section");
+  const returning = params.get("signin") || params.get("kick") || params.get("ticket") || params.get("result");
+  if (!tab && !returning) return <LibraryHome />;
+  if (tab === "settings" && !section && !returning) return <SettingsIndex />;
+  const title = tab === "settings"
+    ? SETTINGS_LABEL[(section as SettingsSection) || "accounts"] || "Settings"
+    : LIBRARY_LABEL[libraryTabOf(tab) || "history"];
   return (
     <>
-      <Header title="Library" />
-      <div className="segbar" role="tablist" aria-label="Library">
-        {LIBRARY_TABS.map((id) => (
-          <button
-            key={id}
-            className={`chip ${tab === id ? "on" : ""}`}
-            type="button"
-            role="tab"
-            aria-selected={tab === id}
-            onClick={() => {
-              const next = new URLSearchParams(params);
-              next.set("tab", id);
-              if (id !== "settings") next.delete("section");
-              setParams(next, { replace: true });
-            }}
-          >
-            {LIBRARY_LABEL[id]}
-          </button>
-        ))}
-      </div>
+      <Header title={title} back backTo="/library" />
       {tab === "history" && <HistoryPanel />}
       {tab === "later" && <LaterPanel />}
       {tab === "playlists" && <PlaylistLibrary />}
       {tab === "subscriptions" && <SubscriptionsPanel />}
-      {tab === "settings" && <SettingsPage />}
+      {(tab === "settings" || returning) && <SettingsPage />}
+    </>
+  );
+}
+
+function LibraryHome() {
+  return (
+    <>
+      <Header title="Library" />
+      <ul className="ios-group">
+        {(["history", "later", "playlists", "subscriptions"] as const).map((id) => (
+          <li key={id}>
+            <Link className="ios-row" to={`/library?tab=${id}`}>
+              <Icon name={id === "history" ? "library" : id === "later" ? "download" : id === "playlists" ? "subs" : "subs"} />
+              <span>{LIBRARY_LABEL[id]}</span>
+              <span className="chev" aria-hidden="true">›</span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+      <ul className="ios-group">
+        {SETTINGS_SECTIONS.map((id) => (
+          <li key={id}>
+            <Link className="ios-row" to={`/library?tab=settings&section=${id}`}>
+              <Glyph name={id === "notifications" ? "bell" : "settings"} />
+              <span>{SETTINGS_LABEL[id]}</span>
+              <span className="chev" aria-hidden="true">›</span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function SettingsIndex() {
+  return (
+    <>
+      <Header title="Settings" back backTo="/library" />
+      <ul className="ios-group">
+        {SETTINGS_SECTIONS.map((id) => (
+          <li key={id}>
+            <Link className="ios-row" to={`/library?tab=settings&section=${id}`}>
+              <span>{SETTINGS_LABEL[id]}</span>
+              <span className="chev" aria-hidden="true">›</span>
+            </Link>
+          </li>
+        ))}
+      </ul>
     </>
   );
 }
 
 function SubscriptionsPanel() {
   const lib = useLibrary();
-  const [params, setParams] = useSearchParams();
+  const [importOpen, setImportOpen] = useState(false);
   return (
-    <div className="panel">
-      <div className="spread"><strong>Subscriptions</strong><span className="subline">On this device</span></div>
-      {lib.subs.length === 0 && (
-        <div className="stack">
-          <p style={{ margin: 0 }}>Sign in to see your subscriptions.</p>
-          <button className="primary" type="button" onClick={() => {
-            const next = new URLSearchParams(params);
-            next.set("tab", "settings");
-            next.set("section", "accounts");
-            setParams(next, { replace: true });
-          }}>Sign in to platforms</button>
-          <p className="subline">Or subscribe from a channel. That follow stays on this device.</p>
-          <ImportSubscriptions existing={lib.subs} onAdd={lib.updateSubs} onToast={lib.showToast} showExport={false} />
+    <>
+      <ul className="ios-group">
+        <li>
+          <button className="ios-row" type="button" onClick={() => setImportOpen(true)}>
+            <Glyph name="upload" />
+            <span>Import</span>
+            <span className="chev" aria-hidden="true">›</span>
+          </button>
+        </li>
+      </ul>
+      {lib.subs.length === 0 ? <EmptyState title="No channels on this device yet." /> : (
+        <ul className="ios-group">
+          {lib.subs.map((sub) => (
+            <li key={`${sub.source}:${sub.id}`}>
+              <div className="ios-row">
+                <PlatformIcon id={sub.source} />
+                <Link to={`/channel/${sub.source}/${encodeURIComponent(sub.id)}`}>{sub.name}</Link>
+                <button className="text-btn" type="button" onClick={() => lib.updateSubs(lib.subs.filter((item) => !(item.source === sub.source && item.id === sub.id)))}>Remove</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {importOpen && (
+        <div className="sheet-backdrop" onClick={() => setImportOpen(false)}>
+          <div className="sheet stack" role="dialog" aria-label="Import subscriptions" onClick={(event) => event.stopPropagation()}>
+            <div className="spread">
+              <strong>Import</strong>
+              <button className="text-btn" type="button" onClick={() => setImportOpen(false)}>Done</button>
+            </div>
+            <ImportSubscriptions existing={lib.subs} onAdd={lib.updateSubs} onToast={lib.showToast} bare showExport={false} />
+          </div>
         </div>
       )}
-      {lib.subs.map((sub) => (
-        <div className="spread" key={`${sub.source}:${sub.id}`} style={{ padding: "8px 0" }}>
-          <Link to={`/channel/${sub.source}/${encodeURIComponent(sub.id)}`}><PlatformIcon id={sub.source} /> {sub.name} <span className="subline">{PLATFORM_LABEL[sub.source]}</span></Link>
-          <button className="text-btn" type="button" onClick={() => lib.updateSubs(lib.subs.filter((item) => !(item.source === sub.source && item.id === sub.id)))}>Remove</button>
-        </div>
-      ))}
-    </div>
+    </>
   );
 }
 
@@ -1471,8 +1536,8 @@ function HistoryPanel() {
   const lib = useLibrary();
   return (
     <>
-      <button className="ghost" type="button" onClick={() => lib.updateHistory([])}>Clear history</button>
-      <div className="stack" style={{ marginTop: 12 }}>
+      {lib.history.length === 0 && <EmptyState title="Nothing watched yet." />}
+      <div className="stack">
         {lib.history.map((item) => (
           <Link className="list-row" key={`${item.source}:${item.id}`} to={`/watch/${item.source}/${encodeURIComponent(item.id)}`}>
             {item.thumbnail ? <img src={item.thumbnail} alt="" referrerPolicy="no-referrer" /> : <span />}
@@ -1484,6 +1549,7 @@ function HistoryPanel() {
           </Link>
         ))}
       </div>
+      {lib.history.length > 0 && <button className="ios-row" type="button" onClick={() => lib.updateHistory([])}>Clear history</button>}
     </>
   );
 }
@@ -1492,6 +1558,7 @@ function LaterPanel() {
   const lib = useLibrary();
   return (
     <>
+      {lib.later.length === 0 && <EmptyState title="Nothing saved for later." />}
       {lib.later.map((item) => (
         <div className="list-row" key={`${item.source}:${item.id}`}>
           <Link to={`/watch/${item.source}/${encodeURIComponent(item.id)}`}>{item.thumbnail ? <img src={item.thumbnail} alt="" referrerPolicy="no-referrer" /> : <span />}</Link>
@@ -1579,35 +1646,47 @@ function SettingsPage() {
   }, [lib.profile.id]);
   useEffect(() => {
     if (!auth || auth.mode !== "device" || !platform || !pendingAccount) return;
-    const timer = window.setInterval(async () => {
+    let stop = false;
+    const poll = async () => {
+      if (stop) return;
       const result = await api.pollAuth(platform, pendingAccount).catch(() => null);
-      if (!result) return;
+      if (stop || !result) return;
       if (result.done) {
-        window.clearInterval(timer);
+        stop = true;
         setAuth(null);
         setPhase("success");
         setAuthMessage(result.message);
         lib.showToast(result.message);
-        const data = await api.accounts();
-        setAccounts(data.accounts);
+        const data = await api.accounts().catch(() => null);
+        if (data) setAccounts(data.accounts);
+        else setAccounts((await loadVault(lib.profile.id).catch(() => [])) as AccountStatus[]);
         window.dispatchEvent(new Event("harbor-refresh"));
         return;
       }
-      if (/start sign-in again|expired/i.test(result.message)) {
-        window.clearInterval(timer);
+      if (/start sign-in again|didn't return/i.test(result.message)) {
+        stop = true;
         setPhase("error");
         setAuthMessage(result.message);
       }
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [auth, platform, pendingAccount]);
+    };
+    void poll();
+    const onResume = () => {
+      if (document.visibilityState === "hidden") return;
+      void poll();
+    };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("pageshow", onResume);
+    window.addEventListener("focus", onResume);
+    const timer = window.setInterval(() => void poll(), 3000);
+    return () => {
+      stop = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("pageshow", onResume);
+      window.removeEventListener("focus", onResume);
+    };
+  }, [auth, platform, pendingAccount, lib.profile.id]);
   const fileName = `harbor-${lib.profile.name.replace(/\s+/g, "-").toLowerCase()}.json`;
-  function pickSection(section: SettingsSection) {
-    const next = new URLSearchParams(params);
-    next.set("tab", "settings");
-    next.set("section", section);
-    setParams(next, { replace: true });
-  }
   function openSheet(site: PlatformId) {
     setSheet(site);
     if (platform === site && (phase === "working" || phase === "waiting")) return;
@@ -1663,13 +1742,6 @@ function SettingsPage() {
   }
   return (
     <>
-      <div className="segbar" role="tablist" aria-label="Settings">
-        {SETTINGS_SECTIONS.map((id) => (
-          <button key={id} className={`chip ${requested === id ? "on" : ""}`} type="button" role="tab" aria-selected={requested === id} onClick={() => pickSection(id)}>
-            {SETTINGS_LABEL[id]}
-          </button>
-        ))}
-      </div>
       <div className="stack">
         {requested === "accounts" && <AccountsPanel
           accounts={accounts}
@@ -1686,6 +1758,13 @@ function SettingsPage() {
           onSwitch={setSwitchFor}
           onSignIn={beginSignIn}
           onPeerTube={connectPeerTube}
+          onFollow={(channel) => {
+            const exists = lib.subs.some((item) => item.source === channel.source && item.id === channel.id);
+            if (!exists) lib.updateSubs([{ ...channel, notify: true }, ...lib.subs]);
+            setPhase("success");
+            setAuthMessage(`Following ${channel.name}.`);
+          }}
+          onNotify={(site) => { void enablePush(lib.subs.filter((item) => item.source === site)).then(lib.showToast); }}
           onSignOut={async (account) => {
             await api.logout(account.platform, account.id);
             setAccounts((await api.accounts()).accounts);
@@ -1696,8 +1775,6 @@ function SettingsPage() {
             window.dispatchEvent(new Event("harbor-refresh"));
             lib.showToast(`${PLATFORM_LABEL[account.platform]} is now ${account.name || "the other account"}`);
           }}
-          onImport={lib.updateSubs}
-          onToast={lib.showToast}
         />}
         {requested === "notifications" && <section className="panel stack" id="follows">
           <strong>Follows on this device</strong>
@@ -2075,14 +2152,9 @@ function DownloadsPage() {
     <>
       <Header title="Downloads" />
       <div className="stack">
-        <p className="note">
-          Saved videos stay on this device for {lib.profile.name}, even on a plane. On an iPhone, iOS can delete a website's files when storage is low, especially in a browser tab or Private Browsing. Adding Harbor to the home screen and asking to keep downloads gives them the best chance. Apple does not promise they will stay forever.
-        </p>
-        <div className="spread">
-          <span>{formatBytes(used)} saved here{quota ? ` · about ${formatBytes(quota)} allowed for this site` : ""}</span>
-          <button className="ghost" type="button" onClick={async () => setKept(await askToKeep())}>{kept ? "Keeping downloads" : "Ask to keep downloads"}</button>
-        </div>
-        {items.length === 0 && <p className="empty">Nothing saved yet. Open a video and tap Download.</p>}
+        <p className="subline">{formatBytes(used)} saved for {lib.profile.name}{quota ? ` · ${formatBytes(quota)} allowed` : ""}</p>
+        <button className="ios-row" type="button" onClick={async () => setKept(await askToKeep())}>{kept ? "Keeping downloads" : "Ask to keep downloads"}</button>
+        {items.length === 0 && <EmptyState title="Nothing saved yet. Open a video and choose Download." />}
         {items.map((item) => (
           <div className="panel stack" key={item.id}>
             <div className="spread">

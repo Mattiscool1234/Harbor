@@ -75,6 +75,8 @@ export interface VideoDetails extends VideoItem {
   audioProxyUrl?: string;
   related: VideoItem[];
   warning?: string;
+  /** When the live broadcast started. Offset for a later replay is measured from here. */
+  streamStartedAt?: string;
   /** Official embed the browser can load when this server cannot play the file. */
   embed?: EmbedTarget;
   /** Direct extraction failed or the site is blocking this server. */
