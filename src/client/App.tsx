@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import QRCode from "qrcode";
 import type { AccountStatus, AuthStart, ChannelInfo, ChannelRef, CommentItem, HarborPlaylist, HistoryEntry, LibraryBackup, PlatformId, PlaylistVideo, UserSettings, VideoDetails, VideoItem } from "../shared/types";
 import { PLATFORM_LABEL, PLATFORMS } from "../shared/types";
@@ -37,6 +37,10 @@ import {
   videoToPlaylist,
   type Profile,
 } from "./library";
+import { Glyph, PlatformIcon } from "./icons";
+import { ChecklistSheet, MoreMenu } from "./menus";
+import { exportSubscriptions } from "./sub-import";
+import { PullRefresh } from "./pull-refresh";
 import { ImportPlaylists } from "./playlist-panel";
 import { FilterBar } from "./filters";
 import { ImportSubscriptions } from "./import-panel";
@@ -62,6 +66,7 @@ export function App() {
   const [later, setLater] = useState<HistoryEntry[]>([]);
   const [playlists, setPlaylists] = useState<HarborPlaylist[]>([]);
   const [playlistMenu, setPlaylistMenu] = useState<PlaylistVideo | null>(null);
+  const [fault, setFault] = useState("");
   const [toast, setToast] = useState<Toast>(null);
   const [reauth, setReauth] = useState<string | null>(null);
   const [switcher, setSwitcher] = useState(false);
@@ -186,6 +191,25 @@ export function App() {
     savePlaylists(profile.id, next);
   }
 
+  useEffect(() => {
+    const onError = (event: ErrorEvent) => setFault(event.message || "Something went wrong");
+    const onReject = (event: PromiseRejectionEvent) => {
+      const reason = event.reason;
+      setFault(reason instanceof Error ? reason.message : "Something went wrong");
+    };
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onReject);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onReject);
+    };
+  }, []);
+  useEffect(() => {
+    if (!fault) return;
+    const timer = window.setTimeout(() => setFault(""), 4200);
+    return () => window.clearTimeout(timer);
+  }, [fault]);
+
   const showToast = useCallback((text: string, action?: Toast extends null ? never : NonNullable<Toast>["action"]) => {
     setToast({ text, action });
     window.setTimeout(() => setToast(null), 4200);
@@ -212,10 +236,11 @@ export function App() {
             View downloads on this device
           </button>
         </div>
+        {fault && <p className="toast fault-toast" role="status">{fault}</p>}
       </div>
     );
   }
-  if (gate === "locked") return <Passcode onUnlock={() => setGate("ready")} />;
+  if (gate === "locked") return <><Passcode onUnlock={() => setGate("ready")} />{fault && <p className="toast fault-toast" role="status">{fault}</p>}</>;
   if (!profile) {
     return (
       <ProfileDoor
@@ -279,10 +304,10 @@ export function App() {
             <Route path="/library" element={<LibraryPage />} />
             <Route path="/downloads" element={<DownloadsPage />} />
             <Route path="/downloads/play/:id" element={<OfflineWatch />} />
-            <Route path="/history" element={<HistoryPage />} />
-            <Route path="/later" element={<LaterPage />} />
+            <Route path="/history" element={<Navigate to="/library?tab=history" replace />} />
+            <Route path="/later" element={<Navigate to="/library?tab=later" replace />} />
             <Route path="/playlist/:id" element={<PlaylistPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/settings" element={<SettingsRedirect />} />
             <Route path="/guide" element={<GuidePage />} />
             <Route path="/watch/:source/:id" element={<WatchPage />} />
             <Route path="/channel/:source/:id" element={<ChannelPage />} />
@@ -305,6 +330,7 @@ export function App() {
             />
           )}
           {playlistMenu && <PlaylistMenu video={playlistMenu} onClose={() => setPlaylistMenu(null)} />}
+          {fault && <p className="toast fault-toast" role="status">{fault}</p>}
           {toast && (
             <div className="toast" role="status">
               <span>{toast.text}</span>
@@ -454,12 +480,11 @@ function Sidebar() {
       <NavLink to="/" end>Home</NavLink>
       <NavLink to="/subscriptions">Subscriptions</NavLink>
       <NavLink to="/live">Live</NavLink>
-      <NavLink to="/search">Search</NavLink>
       <NavLink to="/downloads">Downloads</NavLink>
       <NavLink to="/library">Library</NavLink>
       <div className="spacer" />
-      <NavLink to="/settings#accounts">Accounts</NavLink>
-      <NavLink to="/settings">Settings</NavLink>
+      <NavLink to="/library?tab=settings&section=accounts">Accounts</NavLink>
+      <NavLink to="/library?tab=settings">Settings</NavLink>
       <NavLink to="/guide">Add to Home Screen</NavLink>
       <button className="linkish" type="button" onClick={openSwitcher}>
         <span className="swatch" style={{ background: profile.color, width: 28, height: 28, fontSize: 13 }}>{profile.name.slice(0, 1)}</span>
@@ -475,7 +500,6 @@ function TabBar() {
       <NavLink to="/" end><Icon name="home" />Home</NavLink>
       <NavLink to="/subscriptions"><Icon name="subs" />Subs</NavLink>
       <NavLink to="/live"><Icon name="live" />Live</NavLink>
-      <NavLink to="/search"><Icon name="search" />Search</NavLink>
       <NavLink to="/downloads"><Icon name="download" />Downloads</NavLink>
       <NavLink to="/library"><Icon name="library" />Library</NavLink>
     </nav>
@@ -496,7 +520,7 @@ function Header({ title, back }: { title: string; back?: boolean }) {
       <h1>{title}</h1>
       <div className="topbar-actions">
         <Link className="icon-btn accounts-link" to="/settings#accounts" aria-label="Accounts">
-          Accounts
+          <Glyph name="settings" /> Accounts
         </Link>
         <button className="avatar-inline mobile-only" type="button" aria-label={`Switch from ${profile.name}`} onClick={openSwitcher}>
           <span className="swatch" style={{ background: profile.color, width: 32, height: 32, fontSize: 14 }}>{profile.name.slice(0, 1)}</span>
@@ -585,28 +609,33 @@ function Cards({ items, fresh }: { items: VideoItem[]; fresh?: Set<string> }) {
 
 function Home() {
   const { settings, subs, history, profile } = useLibrary();
+  const [params, setParams] = useSearchParams();
+  const q = params.get("q") || "";
+  const searching = q.trim().length >= 2;
   const [items, setItems] = useState<VideoItem[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [searchItems, setSearchItems] = useState<VideoItem[]>([]);
+  const [searchWarnings, setSearchWarnings] = useState<string[]>([]);
   const [filter, setFilter] = useTabFilter("home");
   const [seenTick, setSeenTick] = useState(0);
   const [loading, setLoading] = useState(true);
   const platforms = enabledPlatforms(settings).join(",");
   const subKey = subs.map((item) => `${item.source}:${item.id}`).join(",");
+  const reloadFeed = useCallback(() => {
+    setLoading(true);
+    return api.home(enabledPlatforms(settings), subs.map((item) => ({ source: item.source, id: item.id })))
+      .then((data) => {
+        setItems(data.items);
+        setWarnings(data.warnings || []);
+        primeSeen(profile.id, data.items);
+      })
+      .catch(() => undefined)
+      .finally(() => setLoading(false));
+  }, [platforms, subKey, profile.id]);
   useEffect(() => {
     let stop = false;
-    setLoading(true);
-    const refresh = () => {
-      api.home(enabledPlatforms(settings), subs.map((item) => ({ source: item.source, id: item.id })))
-        .then((data) => {
-          if (stop) return;
-          setItems(data.items);
-          setWarnings(data.warnings || []);
-          primeSeen(profile.id, data.items);
-        })
-        .catch(() => undefined)
-        .finally(() => setLoading(false));
-    };
-    refresh();
+    reloadFeed();
+    const refresh = () => { if (!stop) void reloadFeed(); };
     window.addEventListener("harbor-refresh", refresh);
     const onSeen = () => setSeenTick((value) => value + 1);
     window.addEventListener("harbor-seen", onSeen);
@@ -615,9 +644,25 @@ function Home() {
       window.removeEventListener("harbor-refresh", refresh);
       window.removeEventListener("harbor-seen", onSeen);
     };
-  }, [platforms, subKey, profile.id]);
-  const visible = items.filter((item) => passesFeedFilters(item, filter, settings, settings.hideWatched && isWatched(history, item.source, item.id)));
-  const fresh = useMemo(() => new Set(freshKeys(profile.id, items)), [profile.id, items, seenTick]);
+  }, [reloadFeed]);
+  useEffect(() => {
+    if (!searching) {
+      setSearchItems([]);
+      setSearchWarnings([]);
+      return;
+    }
+    const handle = window.setTimeout(() => {
+      const selected = filter.platforms.length ? filter.platforms : enabledPlatforms(settings);
+      api.search(q.trim(), selected).then((data) => {
+        setSearchItems(data.items);
+        setSearchWarnings(data.warnings || []);
+      }).catch(() => undefined);
+    }, 250);
+    return () => window.clearTimeout(handle);
+  }, [q, searching, filter.platforms, platforms]);
+  const sourceItems = searching ? searchItems : items;
+  const visible = sourceItems.filter((item) => passesFeedFilters(item, filter, settings, settings.hideWatched && isWatched(history, item.source, item.id)));
+  const fresh = useMemo(() => new Set(freshKeys(profile.id, sourceItems)), [profile.id, sourceItems, seenTick]);
   useEffect(() => {
     updateAppBadge(freshKeys(profile.id, items).length);
   }, [profile.id, items, seenTick]);
@@ -625,9 +670,20 @@ function Home() {
   return (
     <>
       <Header title="Home" />
-      {!dismissedInstall() && <InstallBanner />}
+      <PullRefresh onRefresh={searching ? () => api.search(q.trim(), filter.platforms.length ? filter.platforms : enabledPlatforms(settings)).then((data) => { setSearchItems(data.items); setSearchWarnings(data.warnings || []); }) : reloadFeed} />
+      <form className="search-wrap" onSubmit={(event) => event.preventDefault()}>
+        <span className="glyph-search"><Glyph name="search" /></span>
+        <input
+          className="searchbox"
+          value={q}
+          placeholder="Search"
+          aria-label="Search"
+          onChange={(event) => setParams(event.target.value ? { q: event.target.value } : {}, { replace: true })}
+        />
+      </form>
+      {!searching && !dismissedInstall() && <InstallBanner />}
       <FilterBar value={filter} onChange={setFilter} />
-      {resume.length > 0 && filter.kind === "all" && (
+      {!searching && resume.length > 0 && filter.kind === "all" && (
         <>
           <div className="section-label">Continue</div>
           <div className="continue">
@@ -640,8 +696,8 @@ function Home() {
           </div>
         </>
       )}
-      {warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
-      {loading && !items.length ? <p className="empty">Gathering videos…</p> : <Cards items={visible} fresh={fresh} />}
+      {(searching ? searchWarnings : warnings).map((warning) => <p className="warning" key={warning}>{warning}</p>)}
+      {!searching && loading && !items.length ? <p className="empty">Gathering videos…</p> : <Cards items={visible} fresh={fresh} />}
     </>
   );
 }
@@ -683,47 +739,9 @@ function Live() {
 }
 
 function SearchPage() {
-  const { settings, history, profile } = useLibrary();
-  const [params, setParams] = useSearchParams();
+  const [params] = useSearchParams();
   const q = params.get("q") || "";
-  const [items, setItems] = useState<VideoItem[]>([]);
-  const [warnings, setWarnings] = useState<string[]>([]);
-  const [filter, setFilter] = useTabFilter("search");
-  const [seenTick, setSeenTick] = useState(0);
-  const platforms = (filter.platforms.length ? filter.platforms : enabledPlatforms(settings)).join(",");
-  useEffect(() => {
-    if (q.trim().length < 2) {
-      setItems([]);
-      return;
-    }
-    const handle = window.setTimeout(() => {
-      api.search(q.trim(), platforms.split(",").filter(Boolean)).then((data) => {
-        setItems(data.items);
-        setWarnings(data.warnings || []);
-        primeSeen(profile.id, data.items);
-      }).catch(() => undefined);
-    }, 250);
-    return () => window.clearTimeout(handle);
-  }, [q, platforms, profile.id]);
-  useEffect(() => {
-    const onSeen = () => setSeenTick((value) => value + 1);
-    window.addEventListener("harbor-seen", onSeen);
-    return () => window.removeEventListener("harbor-seen", onSeen);
-  }, []);
-  const visible = items.filter((item) => passesFeedFilters(item, filter, settings, settings.hideWatched && isWatched(history, item.source, item.id)));
-  const fresh = useMemo(() => new Set(freshKeys(profile.id, items)), [profile.id, items, seenTick]);
-  return (
-    <>
-      <Header title="Search" />
-      <input className="searchbox" value={q} placeholder="Search every site that's turned on" onChange={(event) => setParams(event.target.value ? { q: event.target.value } : {}, { replace: true })} />
-      <div style={{ height: 12 }} />
-      <FilterBar value={filter} onChange={setFilter} />
-      {filter.kind === "short" && settings.hideShorts && <p className="subline">Shorts are hidden in Settings.</p>}
-      {filter.kind === "live" && settings.hideLive && <p className="subline">Live streams are hidden in Settings.</p>}
-      {warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
-      {q.trim().length >= 2 && <Cards items={visible} fresh={fresh} />}
-    </>
-  );
+  return <Navigate to={q ? `/?q=${encodeURIComponent(q)}` : "/"} replace />;
 }
 
 function SubscriptionsPage() {
@@ -735,21 +753,26 @@ function SubscriptionsPage() {
   const [seenTick, setSeenTick] = useState(0);
   const platforms = (filter.platforms.length ? filter.platforms : enabledPlatforms(settings)).join(",");
   const subKey = subs.map((item) => `${item.source}:${item.id}`).join(",");
+  const visible = items.filter((item) => passesFeedFilters(item, filter, settings, settings.hideWatched && isWatched(history, item.source, item.id)));
+  const fresh = useMemo(() => new Set(freshKeys(profile.id, items)), [profile.id, items, seenTick]);
+  useEffect(() => {
+    updateAppBadge(freshKeys(profile.id, items).length);
+  }, [profile.id, items, seenTick]);
+  const reload = useCallback(() => {
+    setLoading(true);
+    return api.home(platforms.split(",").filter(Boolean), subs.map((item) => ({ source: item.source, id: item.id })), true)
+      .then((data) => {
+        setItems(data.items);
+        setWarnings(data.warnings || []);
+        primeSeen(profile.id, data.items);
+      })
+      .catch(() => undefined)
+      .finally(() => setLoading(false));
+  }, [platforms, subKey, profile.id]);
   useEffect(() => {
     let stop = false;
-    setLoading(true);
-    const refresh = () => {
-      api.home(platforms.split(",").filter(Boolean), subs.map((item) => ({ source: item.source, id: item.id })), true)
-        .then((data) => {
-          if (stop) return;
-          setItems(data.items);
-          setWarnings(data.warnings || []);
-          primeSeen(profile.id, data.items);
-        })
-        .catch(() => undefined)
-        .finally(() => { if (!stop) setLoading(false); });
-    };
-    refresh();
+    void reload();
+    const refresh = () => { if (!stop) void reload(); };
     window.addEventListener("harbor-refresh", refresh);
     const onSeen = () => setSeenTick((value) => value + 1);
     window.addEventListener("harbor-seen", onSeen);
@@ -758,15 +781,11 @@ function SubscriptionsPage() {
       window.removeEventListener("harbor-refresh", refresh);
       window.removeEventListener("harbor-seen", onSeen);
     };
-  }, [platforms, subKey, profile.id]);
-  const visible = items.filter((item) => passesFeedFilters(item, filter, settings, settings.hideWatched && isWatched(history, item.source, item.id)));
-  const fresh = useMemo(() => new Set(freshKeys(profile.id, items)), [profile.id, items, seenTick]);
-  useEffect(() => {
-    updateAppBadge(freshKeys(profile.id, items).length);
-  }, [profile.id, items, seenTick]);
+  }, [reload]);
   return (
     <>
       <Header title="Subscriptions" />
+      <PullRefresh onRefresh={reload} />
       <FilterBar value={filter} onChange={setFilter} />
       {warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
       {!loading && subs.length === 0 && items.length === 0 && (
@@ -774,7 +793,7 @@ function SubscriptionsPage() {
           <p style={{ margin: 0 }}>Sign in to see your subscriptions.</p>
           <Link className="primary" to="/settings#accounts" style={{ alignSelf: "flex-start" }}>Sign in to platforms</Link>
           <p className="subline">You can also subscribe without signing in. Those follows stay on this device and show up here.</p>
-          <ImportSubscriptions existing={subs} onAdd={updateSubs} onToast={showToast} />
+          <ImportSubscriptions existing={subs} onAdd={updateSubs} onToast={showToast} showExport={false} />
         </section>
       )}
       {loading && !items.length ? <p className="empty">Gathering videos…</p> : <Cards items={visible} fresh={fresh} />}
@@ -816,9 +835,11 @@ function WatchPage() {
       const embeddable = Boolean(data.embed || routeEmbed(source, videoId));
       const direct = Boolean(data.hlsUrl || data.streams.some((stream) => stream.url));
       const saved = isPlatform(source) ? loadPlayerChoice(source) : null;
-      const useEmbed = embeddable && (saved === "embed" || data.playbackBlocked || !direct);
+      const rumbleEmbed = source === "rumble" && embeddable;
+      const useEmbed = rumbleEmbed || (embeddable && (saved === "embed" || data.playbackBlocked || !direct));
       setMode(useEmbed ? "embed" : "direct");
-      if (useEmbed && saved !== "embed" && isPlatform(source) && (data.playbackBlocked || !direct)) savePlayerChoice(source, "embed");
+      if (rumbleEmbed) savePlayerChoice("rumble", "embed");
+      else if (useEmbed && saved !== "embed" && isPlatform(source) && (data.playbackBlocked || !direct)) savePlayerChoice(source, "embed");
       markSeen(lib.profile.id, data.source, data.id);
       window.dispatchEvent(new Event("harbor-seen"));
     }
@@ -910,7 +931,7 @@ function WatchPage() {
               ))}
             </ol>
           )}
-          {target && (
+          {target && details.source !== "rumble" && (
             <div className="player-tools">
               <button className="ghost" type="button" onClick={() => chooseMode(mode === "embed" ? "direct" : "embed")}>
                 {mode === "embed" ? "Try direct" : "Use embedded player"}
@@ -1072,47 +1093,69 @@ function AccountsPanel({
   onToast: (text: string) => void;
 }) {
   const canSignIn = new Set<PlatformId>(["youtube", "twitch", "kick"]);
+  const [openSite, setOpenSite] = useState<PlatformId | null>(null);
+  const [importSite, setImportSite] = useState<PlatformId | null>(null);
+  function exportSubs() {
+    const blob = new Blob([exportSubscriptions(existingSubs)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "harbor-subscriptions.json";
+    link.click();
+    URL.revokeObjectURL(url);
+  }
   return (
     <section className="panel stack" id="accounts">
       <h2 className="accounts-title">Accounts</h2>
-      <p className="subline">Sign in to platforms</p>
+      <p className="subline">Tap a site to sign in, import, or turn on notices.</p>
       {PLATFORMS.map((site) => {
         const rows = accounts.filter((account) => account.platform === site);
         const active = rows.find((account) => account.selected) || rows[0];
         const signedIn = Boolean(active && active.status !== "expired");
-        const status = !active ? "Not signed in" : active.status === "expired" ? `Signed in as ${active.name || "this account"} · sign in again` : `Signed in as ${active.name || "this account"}`;
-        const action = rows.length > 1 ? "switch" : signedIn ? "signout" : "signin";
+        const open = openSite === site;
         return (
-          <div className="account-row" key={site}>
-            <span className={`badge ${site}`}>{PLATFORM_LABEL[site].slice(0, 2)}</span>
-            <div className="account-main">
-              <strong>{PLATFORM_LABEL[site]}</strong>
-              <div>{status}</div>
-              <p className="subline">{SIGN_IN_LINE[site]}</p>
-              {canSignIn.has(site) && action === "signin" && (
-                <button className="primary account-cta" type="button" onClick={() => onSignIn(site)}>Sign in</button>
-              )}
-              {canSignIn.has(site) && action === "signout" && active && (
+          <div className="stack" key={site}>
+            <button
+              className="disclosure"
+              type="button"
+              aria-expanded={open}
+              onClick={() => setOpenSite(open ? null : site)}
+            >
+              <span className="row"><PlatformIcon id={site} />{PLATFORM_LABEL[site]}</span>
+              <span className="subline">{signedIn ? "Signed in" : "Not signed in"}</span>
+            </button>
+            {open && (
+              <div className="stack">
+                <p className="subline">{SIGN_IN_LINE[site]}{signedIn && active?.name ? ` Signed in as ${active.name}.` : ""}</p>
                 <div className="row">
-                  <button className="primary account-cta" type="button" onClick={() => onSignOut(active)}>Sign out</button>
-                  <button className="ghost" type="button" onClick={() => onSignIn(site)}>Add another</button>
+                  {canSignIn.has(site) && !signedIn && (
+                    <button className="primary" type="button" onClick={() => onSignIn(site)}>Sign in</button>
+                  )}
+                  {canSignIn.has(site) && signedIn && active && (
+                    <button className="primary" type="button" onClick={() => onSignOut(active)}>Sign out</button>
+                  )}
+                  <MoreMenu
+                    items={[
+                      { id: "import", label: "Import", onSelect: () => setImportSite(site) },
+                      { id: "export", label: "Export", onSelect: exportSubs },
+                      { id: "notify", label: "Notifications", onSelect: () => { void enablePush(existingSubs.filter((item) => item.source === site)).then(onToast); } },
+                      ...(canSignIn.has(site) && rows.length > 1 ? [{ id: "switch", label: "Switch account", onSelect: () => onSwitch(switchFor === site ? null : site) }] : []),
+                      ...(canSignIn.has(site) && signedIn ? [{ id: "add", label: "Add another account", onSelect: () => onSignIn(site) }] : []),
+                    ]}
+                  />
                 </div>
-              )}
-              {canSignIn.has(site) && action === "switch" && (
-                <button className="primary account-cta" type="button" onClick={() => onSwitch(switchFor === site ? null : site)}>Switch account</button>
-              )}
-              {switchFor === site && (
-                <div className="stack">
-                  {rows.map((account) => (
-                    <div className="spread" key={account.id}>
-                      <button className="ghost" type="button" onClick={() => onUse(account)}>{account.selected ? "In use · " : "Use · "}{account.name || "Signed in"}</button>
-                      <button className="text-btn" type="button" onClick={() => onSignOut(account)}>Sign out</button>
-                    </div>
-                  ))}
-                  <button className="ghost" type="button" onClick={() => onSignIn(site)}>Sign in to another</button>
-                </div>
-              )}
-            </div>
+                {switchFor === site && (
+                  <div className="stack">
+                    {rows.map((account) => (
+                      <button key={account.id} className="ghost menu-item" type="button" onClick={() => onUse(account)}>
+                        {account.selected ? "In use · " : "Use · "}{account.name || "Signed in"}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {importSite === site && <ImportSubscriptions existing={existingSubs} onAdd={onImport} onToast={onToast} platform={site} bare />}
+              </div>
+            )}
           </div>
         );
       })}
@@ -1124,7 +1167,6 @@ function AccountsPanel({
         </div>
       )}
       {auth?.mode === "unavailable" && <p className="warning">{auth.message}</p>}
-      <ImportSubscriptions existing={existingSubs} onAdd={onImport} onToast={onToast} />
     </section>
   );
 }
@@ -1204,7 +1246,7 @@ function PlaylistLibrary() {
           <span className="subline">{list.items.length}</span>
         </Link>
       ))}
-      <ImportPlaylists existing={lib.playlists} onAdd={lib.updatePlaylists} onToast={lib.showToast} />
+      <p className="subline">Import and export playlists from Settings, then Backup, then More.</p>
     </div>
   );
 }
@@ -1294,42 +1336,104 @@ function PlaylistMenu({ video, onClose }: { video: PlaylistVideo; onClose: () =>
   );
 }
 
+const LIBRARY_TABS = ["history", "later", "playlists", "subscriptions", "settings"] as const;
+type LibraryTab = (typeof LIBRARY_TABS)[number];
+const LIBRARY_LABEL: Record<LibraryTab, string> = {
+  history: "History",
+  later: "Watch later",
+  playlists: "Playlists",
+  subscriptions: "Subscriptions",
+  settings: "Settings",
+};
+
+function libraryTabOf(value: string | null): LibraryTab | null {
+  return LIBRARY_TABS.includes(value as LibraryTab) ? (value as LibraryTab) : null;
+}
+
 function LibraryPage() {
-  const lib = useLibrary();
+  const [params, setParams] = useSearchParams();
+  const requested = libraryTabOf(params.get("tab"));
+  const remembered = libraryTabOf(typeof localStorage !== "undefined" ? localStorage.getItem("harbor.libraryTab") : null);
+  const tab = requested || remembered || "history";
+  useEffect(() => {
+    localStorage.setItem("harbor.libraryTab", tab);
+    if (params.get("tab") !== tab) {
+      const next = new URLSearchParams(params);
+      next.set("tab", tab);
+      setParams(next, { replace: true });
+    }
+  }, [tab, params, setParams]);
   return (
     <>
       <Header title="Library" />
-      <div className="stack">
-        <Link className="panel spread" to="/history"><span>History</span><span className="subline">{lib.history.length}</span></Link>
-        <Link className="panel spread" to="/later"><span>Watch later</span><span className="subline">{lib.later.length}</span></Link>
-        <PlaylistLibrary />
-        <div className="panel">
-          <div className="spread"><strong>Subscriptions</strong><span className="subline">On this device</span></div>
-          {lib.subs.length === 0 && (
-            <div className="stack">
-              <p style={{ margin: 0 }}>Sign in to see your subscriptions.</p>
-              <Link className="primary" to="/settings#accounts" style={{ alignSelf: "flex-start" }}>Sign in to platforms</Link>
-              <p className="subline">Or subscribe from a channel. That follow stays on this device.</p>
-            </div>
-          )}
-          {lib.subs.map((sub) => (
-            <div className="spread" key={`${sub.source}:${sub.id}`} style={{ padding: "8px 0" }}>
-              <Link to={`/channel/${sub.source}/${encodeURIComponent(sub.id)}`}>{sub.name} <span className="subline">{PLATFORM_LABEL[sub.source]}</span></Link>
-              <button className="text-btn" type="button" onClick={() => lib.updateSubs(lib.subs.filter((item) => !(item.source === sub.source && item.id === sub.id)))}>Remove</button>
-            </div>
-          ))}
-        </div>
-        <Link className="panel" to="/settings">Settings, sign-in, and backups</Link>
+      <div className="segbar" role="tablist" aria-label="Library">
+        {LIBRARY_TABS.map((id) => (
+          <button
+            key={id}
+            className={`chip ${tab === id ? "on" : ""}`}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            onClick={() => {
+              const next = new URLSearchParams(params);
+              next.set("tab", id);
+              if (id !== "settings") next.delete("section");
+              setParams(next, { replace: true });
+            }}
+          >
+            {LIBRARY_LABEL[id]}
+          </button>
+        ))}
       </div>
+      {tab === "history" && <HistoryPanel />}
+      {tab === "later" && <LaterPanel />}
+      {tab === "playlists" && <PlaylistLibrary />}
+      {tab === "subscriptions" && <SubscriptionsPanel />}
+      {tab === "settings" && <SettingsPage />}
     </>
   );
 }
 
-function HistoryPage() {
+function SubscriptionsPanel() {
+  const lib = useLibrary();
+  const [params, setParams] = useSearchParams();
+  return (
+    <div className="panel">
+      <div className="spread"><strong>Subscriptions</strong><span className="subline">On this device</span></div>
+      {lib.subs.length === 0 && (
+        <div className="stack">
+          <p style={{ margin: 0 }}>Sign in to see your subscriptions.</p>
+          <button className="primary" type="button" onClick={() => {
+            const next = new URLSearchParams(params);
+            next.set("tab", "settings");
+            next.set("section", "accounts");
+            setParams(next, { replace: true });
+          }}>Sign in to platforms</button>
+          <p className="subline">Or subscribe from a channel. That follow stays on this device.</p>
+          <ImportSubscriptions existing={lib.subs} onAdd={lib.updateSubs} onToast={lib.showToast} showExport={false} />
+        </div>
+      )}
+      {lib.subs.map((sub) => (
+        <div className="spread" key={`${sub.source}:${sub.id}`} style={{ padding: "8px 0" }}>
+          <Link to={`/channel/${sub.source}/${encodeURIComponent(sub.id)}`}><PlatformIcon id={sub.source} /> {sub.name} <span className="subline">{PLATFORM_LABEL[sub.source]}</span></Link>
+          <button className="text-btn" type="button" onClick={() => lib.updateSubs(lib.subs.filter((item) => !(item.source === sub.source && item.id === sub.id)))}>Remove</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SettingsRedirect() {
+  const location = useLocation();
+  const hash = location.hash.replace("#", "");
+  const section = ["accounts", "feed", "notifications", "backup", "family"].includes(hash) ? hash : "";
+  return <Navigate to={`/library?tab=settings${section ? `&section=${section}` : ""}`} replace />;
+}
+
+function HistoryPanel() {
   const lib = useLibrary();
   return (
     <>
-      <Header title="History" back />
       <button className="ghost" type="button" onClick={() => lib.updateHistory([])}>Clear history</button>
       <div className="stack" style={{ marginTop: 12 }}>
         {lib.history.map((item) => (
@@ -1347,11 +1451,10 @@ function HistoryPage() {
   );
 }
 
-function LaterPage() {
+function LaterPanel() {
   const lib = useLibrary();
   return (
     <>
-      <Header title="Watch later" back />
       {lib.later.map((item) => (
         <div className="list-row" key={`${item.source}:${item.id}`}>
           <Link to={`/watch/${item.source}/${encodeURIComponent(item.id)}`}>{item.thumbnail ? <img src={item.thumbnail} alt="" referrerPolicy="no-referrer" /> : <span />}</Link>
@@ -1363,9 +1466,20 @@ function LaterPage() {
   );
 }
 
+const SETTINGS_SECTIONS = ["accounts", "feed", "notifications", "backup", "family"] as const;
+type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
+const SETTINGS_LABEL: Record<SettingsSection, string> = {
+  accounts: "Accounts",
+  feed: "Feed",
+  notifications: "Notifications",
+  backup: "Backup",
+  family: "Family",
+};
+
 function SettingsPage() {
   const lib = useLibrary();
-  const location = useLocation();
+  const [params, setParams] = useSearchParams();
+  const requested = SETTINGS_SECTIONS.includes(params.get("section") as SettingsSection) ? (params.get("section") as SettingsSection) : "accounts";
   const [accounts, setAccounts] = useState<AccountStatus[]>([]);
   const [auth, setAuth] = useState<AuthStart | null>(null);
   const [platform, setPlatform] = useState<PlatformId | null>(null);
@@ -1375,7 +1489,8 @@ function SettingsPage() {
   const [code, setCode] = useState("");
   const [qr, setQr] = useState("");
   const [pin, setPin] = useState("");
-  const [params] = useSearchParams();
+  const [showPlaylistImport, setShowPlaylistImport] = useState(false);
+  const backupFile = useRef<HTMLInputElement>(null);
   useEffect(() => {
     loadVault(lib.profile.id).then((rows) => setAccounts(rows as AccountStatus[])).catch(() => undefined);
     if (!navigator.onLine) return;
@@ -1402,10 +1517,13 @@ function SettingsPage() {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [auth, platform, pendingAccount]);
-  useEffect(() => {
-    if (location.hash === "#accounts") document.getElementById("accounts")?.scrollIntoView({ block: "start" });
-  }, [location.hash]);
   const fileName = `harbor-${lib.profile.name.replace(/\s+/g, "-").toLowerCase()}.json`;
+  function pickSection(section: SettingsSection) {
+    const next = new URLSearchParams(params);
+    next.set("tab", "settings");
+    next.set("section", section);
+    setParams(next, { replace: true });
+  }
   async function beginSignIn(site: PlatformId) {
     const accountId = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
     const started = await api.startAuth(site, accountId);
@@ -1416,9 +1534,15 @@ function SettingsPage() {
   }
   return (
     <>
-      <Header title="Settings" back />
+      <div className="segbar" role="tablist" aria-label="Settings">
+        {SETTINGS_SECTIONS.map((id) => (
+          <button key={id} className={`chip ${requested === id ? "on" : ""}`} type="button" role="tab" aria-selected={requested === id} onClick={() => pickSection(id)}>
+            {SETTINGS_LABEL[id]}
+          </button>
+        ))}
+      </div>
       <div className="stack">
-        <AccountsPanel
+        {requested === "accounts" && <AccountsPanel
           accounts={accounts}
           auth={auth}
           switchFor={switchFor}
@@ -1437,17 +1561,19 @@ function SettingsPage() {
           }}
           onImport={lib.updateSubs}
           onToast={lib.showToast}
-        />
-        <section className="panel stack" id="follows">
+        />}
+        {requested === "notifications" && <section className="panel stack" id="follows">
           <strong>Follows on this device</strong>
           <p className="subline">Subscribe works without signing in. The bell sends a notice for a new upload or when they go live, after you turn notifications on.</p>
           <button className="primary account-cta" type="button" onClick={() => enablePush(lib.subs).then(setPushNote).catch((error) => setPushNote(error instanceof Error ? error.message : "Couldn't turn notifications on"))}>
-            Turn on notifications
+            <Glyph name="bell" /> Turn on notifications
           </button>
           {iosNeedsHomeScreen() && <p className="subline">Add Harbor to the Home Screen first. On iPhone, notifications need iOS 16.4 or later, and iOS only asks after you tap the button.</p>}
           {pushNote && <p className="subline">{pushNote}</p>}
           {lib.subs.length === 0 && <p className="subline">No follows yet. Use Subscribe on a channel or a video.</p>}
-          {lib.subs.map((sub) => (
+          {lib.subs.length > 0 && <details className="fold">
+            <summary>Channel bells</summary>
+            {lib.subs.map((sub) => (
             <div className="spread" key={`${sub.source}:${sub.id}`}>
               <span>{sub.name} <span className="subline">{PLATFORM_LABEL[sub.source]}</span></span>
               <span className="row">
@@ -1458,71 +1584,55 @@ function SettingsPage() {
               </span>
             </div>
           ))}
-        </section>
-        <section className="panel stack">
-          <strong>Sites in the mixed feed</strong>
-          <p className="subline">Home, search, and live use every site that's on. Chips can narrow a list, and All is the default.</p>
-          {PLATFORMS.map((item) => (
-            <label key={item} className="spread">
-              <span>{PLATFORM_LABEL[item]}</span>
-              <input
-                type="checkbox"
-                checked={lib.settings.platforms[item]}
-                onChange={(event) => lib.updateSettings({ ...lib.settings, platforms: { ...lib.settings.platforms, [item]: event.target.checked } })}
-              />
-            </label>
-          ))}
-        </section>
-        <section className="panel stack">
-          <strong>Skip buttons</strong>
-          <label className="spread">
-            Seconds
-            <select value={lib.settings.skipSeconds} onChange={(event) => lib.updateSettings({ ...lib.settings, skipSeconds: Number(event.target.value) })}>
-              {[5, 10, 15, 30].map((seconds) => <option key={seconds} value={seconds}>{seconds}</option>)}
-            </select>
-          </label>
-          <p className="subline">Double-tap the left or right of the picture, or use the buttons. On a keyboard: J and L.</p>
-        </section>
-        <section className="panel stack">
-          <strong>SponsorBlock</strong>
-          <p className="subline">YouTube only. Segments show as marks on the bar. Auto-skip can be undone.</p>
-          {SPONSOR_CATEGORIES.map((category) => (
-            <label key={category.id} className="spread">
-              <span><i style={{ background: category.color, width: 10, height: 10, display: "inline-block", borderRadius: 99, marginRight: 8 }} />{category.label}</span>
-              <select
-                value={lib.settings.sponsor[category.id] || "off"}
-                onChange={(event) => lib.updateSettings({ ...lib.settings, sponsor: { ...lib.settings.sponsor, [category.id]: event.target.value as UserSettings["sponsor"][string] } })}
-              >
-                <option value="auto">Auto-skip</option>
-                <option value="button">Skip button</option>
-                <option value="off">Off</option>
+          </details>}
+        </section>}
+        {requested === "feed" && <section className="panel stack">
+          <ChecklistSheet
+            title="Sites in the feed"
+            summary={PLATFORMS.filter((item) => lib.settings.platforms[item]).map((item) => PLATFORM_LABEL[item]).join(", ") || "None"}
+          >
+            {PLATFORMS.map((item) => (
+              <label key={item} className="spread">
+                <span className="row"><PlatformIcon id={item} />{PLATFORM_LABEL[item]}</span>
+                <input
+                  type="checkbox"
+                  checked={lib.settings.platforms[item]}
+                  onChange={(event) => lib.updateSettings({ ...lib.settings, platforms: { ...lib.settings.platforms, [item]: event.target.checked } })}
+                />
+              </label>
+            ))}
+          </ChecklistSheet>
+          <ChecklistSheet
+            title="Filters"
+            summary={[lib.settings.hideWatched && "Watched", lib.settings.hideShorts && "Shorts", lib.settings.hideLive && "Live"].filter(Boolean).join(", ") || "Nothing hidden"}
+          >
+            <label className="spread"><span>Hide watched videos</span><input type="checkbox" checked={lib.settings.hideWatched} onChange={(event) => lib.updateSettings({ ...lib.settings, hideWatched: event.target.checked })} /></label>
+            <label className="spread"><span>Hide Shorts</span><input type="checkbox" checked={lib.settings.hideShorts} onChange={(event) => lib.updateSettings({ ...lib.settings, hideShorts: event.target.checked })} /></label>
+            <label className="spread"><span>Hide live streams</span><input type="checkbox" checked={lib.settings.hideLive} onChange={(event) => lib.updateSettings({ ...lib.settings, hideLive: event.target.checked })} /></label>
+            <label className="spread">
+              Skip seconds
+              <select value={lib.settings.skipSeconds} onChange={(event) => lib.updateSettings({ ...lib.settings, skipSeconds: Number(event.target.value) })}>
+                {[5, 10, 15, 30].map((seconds) => <option key={seconds} value={seconds}>{seconds}</option>)}
               </select>
             </label>
-          ))}
-        </section>
-        <section className="panel stack">
-          <strong>Hide from Home, Subscriptions, and Search</strong>
-          <label className="spread">
-            <span>Hide watched videos</span>
-            <input type="checkbox" checked={lib.settings.hideWatched} onChange={(event) => lib.updateSettings({ ...lib.settings, hideWatched: event.target.checked })} />
-          </label>
-          <label className="spread">
-            <span>Hide Shorts</span>
-            <input type="checkbox" checked={lib.settings.hideShorts} onChange={(event) => lib.updateSettings({ ...lib.settings, hideShorts: event.target.checked })} />
-          </label>
-          <label className="spread">
-            <span>Hide live streams</span>
-            <input type="checkbox" checked={lib.settings.hideLive} onChange={(event) => lib.updateSettings({ ...lib.settings, hideLive: event.target.checked })} />
-          </label>
-        </section>
-        <section className="panel stack">
+            {SPONSOR_CATEGORIES.map((category) => (
+              <label key={category.id} className="spread">
+                <span>{category.label}</span>
+                <select value={lib.settings.sponsor[category.id] || "off"} onChange={(event) => lib.updateSettings({ ...lib.settings, sponsor: { ...lib.settings.sponsor, [category.id]: event.target.value as UserSettings["sponsor"][string] } })}>
+                  <option value="auto">Auto-skip</option>
+                  <option value="button">Skip button</option>
+                  <option value="off">Off</option>
+                </select>
+              </label>
+            ))}
+          </ChecklistSheet>
+        </section>}
+        {requested === "backup" && <section className="panel stack">
           <strong>Move this profile to another device</strong>
           <p className="subline">Export everything includes subscriptions, playlists, history, watch later, and settings. It does not include YouTube, Twitch, or Kick sign-in.</p>
-          <div className="row">
-            <button
-              className="ghost"
-              type="button"
-              onClick={() => {
+          <MoreMenu
+            items={[
+              { id: "everything", label: "Export everything", onSelect: () => {
                 const blob = new Blob([JSON.stringify(backupOf(lib.profile.id), null, 2)], { type: "application/json" });
                 const url = URL.createObjectURL(blob);
                 const link = document.createElement("a");
@@ -1530,43 +1640,40 @@ function SettingsPage() {
                 link.download = fileName;
                 link.click();
                 URL.revokeObjectURL(url);
-              }}
-            >
-              Export everything
-            </button>
-            <label className="ghost" style={{ display: "inline-flex", alignItems: "center" }}>
-              Import file
-              <input
-                type="file"
-                accept="application/json"
-                hidden
-                onChange={async (event) => {
-                  const file = event.target.files?.[0];
-                  if (!file) return;
-                  const backup = JSON.parse(await file.text()) as LibraryBackup;
-                  mergeBackup(lib.profile.id, backup);
-                  lib.updateSettings(loadSettings(lib.profile.id));
-                  lib.updateSubs(loadSubs(lib.profile.id));
-                  lib.updateHistory(loadHistory(lib.profile.id));
-                  lib.updateLater(loadLater(lib.profile.id));
-                  lib.updatePlaylists(loadPlaylists(lib.profile.id));
-                  lib.showToast("Imported");
-                }}
-              />
-            </label>
-          </div>
-          <button
-            className="primary"
-            type="button"
-            onClick={async () => {
-              const result = await api.syncCreate(backupOf(lib.profile.id));
-              setCode(result.code);
-              const url = `${window.location.origin}/sync?code=${result.code}`;
-              setQr(await QRCode.toDataURL(url, { margin: 1, width: 280 }));
+              } },
+              { id: "import", label: "Import backup", onSelect: () => backupFile.current?.click() },
+              { id: "sync", label: "Make a sync code", onSelect: () => { void api.syncCreate(backupOf(lib.profile.id)).then(async (result) => { setCode(result.code); setQr(await QRCode.toDataURL(`${window.location.origin}/sync?code=${result.code}`, { margin: 1, width: 280 })); }); } },
+              { id: "playlists", label: "Import playlists", onSelect: () => setShowPlaylistImport(true) },
+              { id: "export-playlists", label: "Export playlists", onSelect: () => {
+                const blob = new Blob([JSON.stringify({ version: 1, playlists: lib.playlists }, null, 2)], { type: "application/json" });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = url;
+                link.download = "harbor-playlists.json";
+                link.click();
+                URL.revokeObjectURL(url);
+              } },
+            ]}
+          />
+          <input
+            ref={backupFile}
+            type="file"
+            accept="application/json"
+            hidden
+            onChange={async (event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (!file) return;
+              const backup = JSON.parse(await file.text()) as LibraryBackup;
+              mergeBackup(lib.profile.id, backup);
+              lib.updateSettings(loadSettings(lib.profile.id));
+              lib.updateSubs(loadSubs(lib.profile.id));
+              lib.updateHistory(loadHistory(lib.profile.id));
+              lib.updateLater(loadLater(lib.profile.id));
+              lib.updatePlaylists(loadPlaylists(lib.profile.id));
+              lib.showToast("Imported");
             }}
-          >
-            Make a sync code
-          </button>
+          />
           {code && (
             <div>
               <code>{code}</code>
@@ -1574,8 +1681,9 @@ function SettingsPage() {
               {qr && <img className="qr" src={qr} alt="Sync code QR" />}
             </div>
           )}
-        </section>
-        <section className="panel stack">
+          {showPlaylistImport && <ImportPlaylists existing={lib.playlists} onAdd={lib.updatePlaylists} onToast={lib.showToast} bare />}
+        </section>}
+        {requested === "family" && <section className="panel stack">
           <strong>PIN for {lib.profile.name}</strong>
           <p className="subline">Optional. Stops someone else on this device from opening this profile with one tap. It is not a substitute for separate phones.</p>
           <div className="row">
@@ -1595,26 +1703,24 @@ function SettingsPage() {
             >
               Save PIN
             </button>
-            <button
-              className="text-btn"
-              type="button"
-              onClick={() => {
+          </div>
+          <MoreMenu
+            items={[
+              { id: "remove-pin", label: "Remove PIN", onSelect: () => {
                 const list = loadProfiles().map((item) => (item.id === lib.profile.id ? { ...item, pinHash: undefined } : item));
                 saveProfiles(list);
                 lib.refreshProfiles();
                 lib.showToast("PIN removed");
-              }}
-            >
-              Remove PIN
-            </button>
-          </div>
-        </section>
-        <section className="panel stack">
+              } },
+              { id: "people", label: "Switch person", onSelect: () => lib.openSwitcher() },
+              { id: "share", label: "Share Harbor", onSelect: () => shareApp(lib.showToast) },
+            ]}
+          />
           <strong>Family passcode</strong>
           <p className="subline">The passcode lives with whoever hosts Harbor, in the FAMILY_PASSCODE setting. Change that phrase and restart Harbor. Every device asks for the new phrase once. Subscriptions, history, and sign-ins stay. To also wipe saved sign-ins, change SESSION_PEPPER and restart. That is separate from the passcode.</p>
+          <p className="subline">{lib.profiles.map((item) => item.name).join(", ")}</p>
           <Link to="/guide">How to add Harbor to a home screen</Link>
-          <button className="ghost" type="button" onClick={() => shareApp(lib.showToast)}>Share Harbor</button>
-        </section>
+        </section>}
       </div>
     </>
   );
@@ -1734,7 +1840,7 @@ function Switcher({ onClose, onPickProfile }: { onClose: () => void; onPickProfi
           const rows = accounts.filter((account) => account.platform === site);
           return (
             <div key={site} className="stack">
-              <strong>{PLATFORM_LABEL[site]}</strong>
+              <strong className="row"><PlatformIcon id={site} />{PLATFORM_LABEL[site]}</strong>
               {rows.length === 0 && <p className="subline">None yet. Add one in Settings.</p>}
               {rows.map((account) => (
                 <button

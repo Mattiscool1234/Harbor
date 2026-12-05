@@ -35,3 +35,7 @@ services:
         sync: false
       - key: GITHUB_REPOSITORY
         value: Mattiscool1234/Harbor
+      - key: RUMBLE_RELAY_URL
+        sync: false
+      - key: RUMBLE_RELAY_KEY
+        sync: false

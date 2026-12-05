@@ -8,7 +8,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
  */
 
 function pepper(): string {
-  const value = process.env.SESSION_PEPPER || "";
+  const value = (process.env.SESSION_PEPPER || "").trim();
   if (value.length < 16) {
     throw new Error("SESSION_PEPPER is missing");
   }
@@ -20,7 +20,7 @@ export function assertEnv() {
     console.error("Harbor needs FAMILY_PASSCODE. Set it to a phrase your family will type once on each device.");
     process.exit(1);
   }
-  if (!process.env.SESSION_PEPPER || process.env.SESSION_PEPPER.length < 16) {
+  if ((process.env.SESSION_PEPPER || "").trim().length < 16) {
     console.error("Harbor needs SESSION_PEPPER, a long random string. Render can generate it. It is not stored on disk.");
     process.exit(1);
   }

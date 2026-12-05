@@ -2,16 +2,23 @@ import { useState } from "react";
 import type { ChannelRef, PlatformId } from "../shared/types";
 import { PLATFORM_LABEL, PLATFORMS } from "../shared/types";
 import { api } from "./api";
+import { Glyph, PlatformIcon } from "./icons";
 import { channelKey, exportSubscriptions, parseSubscriptionText } from "./sub-import";
 
 export function ImportSubscriptions({
   existing,
   onAdd,
   onToast,
+  platform,
+  bare = false,
+  showExport = true,
 }: {
   existing: ChannelRef[];
   onAdd: (channels: ChannelRef[]) => void;
   onToast: (text: string) => void;
+  platform?: PlatformId;
+  bare?: boolean;
+  showExport?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [note, setNote] = useState("");
@@ -82,17 +89,19 @@ export function ImportSubscriptions({
 
   return (
     <div className="stack">
-      <div className="row">
-        <button className="primary account-cta" type="button" onClick={() => setOpen((value) => !value)}>Import subscriptions</button>
-        <button className="ghost" type="button" onClick={download}>Export subscriptions</button>
-      </div>
-      {open && (
+      {!bare && (
+        <div className="row">
+          <button className="primary account-cta" type="button" onClick={() => setOpen((value) => !value)}><Glyph name="upload" /> Import subscriptions</button>
+          {showExport && <button className="ghost" type="button" onClick={download}><Glyph name="download" /> Export subscriptions</button>}
+        </div>
+      )}
+      {(open || bare) && (
         <div className="stack">
           <p className="subline">One tap brings follows from a signed-in account. Or import a file, or paste channel links. Nothing is added until you confirm the list.</p>
           <div className="row">
-            {PLATFORMS.map((platform) => (
-              <button key={platform} className="ghost" type="button" disabled={busy} onClick={() => fromAccount(platform)}>
-                {PLATFORM_LABEL[platform]}
+            {(platform ? [platform] : PLATFORMS).map((item) => (
+              <button key={item} className="ghost" type="button" disabled={busy} onClick={() => fromAccount(item)}>
+                <PlatformIcon id={item} /> {PLATFORM_LABEL[item]}
               </button>
             ))}
           </div>

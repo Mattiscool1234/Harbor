@@ -1,5 +1,6 @@
 import type { PlaylistVideo } from "../shared/types.js";
-import { fetchJSON, fetchText, SourceError } from "./http.js";
+import { fetchJSON, SourceError } from "./http.js";
+import { rumbleGetText } from "./sources/rumble.js";
 import { youtubePublicPlaylist } from "./sources/youtube.js";
 
 export async function resolvePublicPlaylist(input: string): Promise<{ name: string; items: PlaylistVideo[] }> {
@@ -21,7 +22,7 @@ export async function resolvePublicPlaylist(input: string): Promise<{ name: stri
 }
 
 async function rumblePlaylist(url: URL): Promise<{ name: string; items: PlaylistVideo[] }> {
-  const html = await fetchText(url.toString(), 12000);
+  const html = await rumbleGetText(url.toString(), 12000);
   const title = html.match(/<title>([^<]+)<\/title>/i)?.[1]?.replace(/\s*[-|].*$/, "").trim() || "Rumble playlist";
   const items: PlaylistVideo[] = [];
   const seen = new Set<string>();

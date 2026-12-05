@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 function pepper(): string {
-  return process.env.SESSION_PEPPER || "harbor-dev-pepper";
+  return (process.env.SESSION_PEPPER || "harbor-dev-pepper").trim();
 }
 
 function b64url(value: Buffer | string): string {
