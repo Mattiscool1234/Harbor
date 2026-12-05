@@ -1478,6 +1478,99 @@ function SettingsIndex() {
 function SubscriptionsPanel() {
   const lib = useLibrary();
   const [importOpen, setImportOpen] = useState(false);
+  const [accounts, setAccounts] = useState<AccountStatus[]>([]);
+  const [oauth, setOauth] = useState<OAuthFlags>({ google: false, twitch: false, kick: false });
+  const [auth, setAuth] = useState<AuthStart | null>(null);
+  const [signInFor, setSignInFor] = useState<PlatformId | null>(null);
+  const [pendingAccount, setPendingAccount] = useState<string | null>(null);
+  const [phase, setPhase] = useState<SignPhase>("idle");
+  const [authMessage, setAuthMessage] = useState("");
+  const [autoImport, setAutoImport] = useState<{ site: PlatformId; n: number } | null>(null);
+  const imported = useRef("");
+  useEffect(() => {
+    api.accounts().then((data) => {
+      setAccounts(data.accounts);
+      if (data.oauth) setOauth(data.oauth);
+    }).catch(() => undefined);
+  }, [lib.profile.id]);
+  useEffect(() => {
+    if (!auth || auth.mode !== "device" || !signInFor || !pendingAccount) return;
+    let stop = false;
+    const poll = async () => {
+      if (stop) return;
+      const result = await api.pollAuth(signInFor, pendingAccount).catch(() => null);
+      if (stop || !result?.done) return;
+      stop = true;
+      setAuth(null);
+      setPhase("success");
+      setAuthMessage(result.message);
+      const data = await api.accounts().catch(() => null);
+      if (data) setAccounts(data.accounts);
+    };
+    void poll();
+    const onResume = () => { if (document.visibilityState !== "hidden") void poll(); };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("pageshow", onResume);
+    window.addEventListener("focus", onResume);
+    const timer = window.setInterval(() => void poll(), 3000);
+    return () => {
+      stop = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("pageshow", onResume);
+      window.removeEventListener("focus", onResume);
+    };
+  }, [auth, signInFor, pendingAccount]);
+  useEffect(() => {
+    if (phase !== "success" || !signInFor) return;
+    const token = `${signInFor}:${authMessage}`;
+    if (imported.current === token) return;
+    imported.current = token;
+    const site = signInFor;
+    setSignInFor(null);
+    setAutoImport({ site, n: Date.now() });
+    lib.showToast(authMessage || "Signed in.");
+  }, [phase, signInFor, authMessage]);
+  async function beginSignIn(site: PlatformId, method: "oauth" | "device") {
+    const accountId = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+    setSignInFor(site);
+    setPhase("working");
+    setAuth(null);
+    setAuthMessage("");
+    try {
+      const started = await api.startAuth(site, accountId, method);
+      setPendingAccount(started.accountId || accountId);
+      setAuth(started);
+      if (started.mode === "redirect" && started.verificationUrl) {
+        window.location.assign(started.verificationUrl);
+        return;
+      }
+      if (started.mode === "unavailable") {
+        setPhase("error");
+        setAuthMessage(started.message);
+        return;
+      }
+      setPhase("waiting");
+    } catch (error) {
+      setPhase("error");
+      setAuthMessage(error instanceof Error ? error.message : "Sign-in didn't start.");
+    }
+  }
+  async function connectPeerTube(input: { origin: string; username: string; password: string }) {
+    const accountId = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+    setPhase("working");
+    try {
+      const session = await loginPeerTube(input);
+      await api.connectPeerTube({ accountId, ...session });
+      const data = await api.accounts();
+      setAccounts(data.accounts);
+      setPhase("success");
+      setAuthMessage(session.name ? `Signed in as ${session.name}.` : "Signed in.");
+    } catch (error) {
+      setPhase("error");
+      setAuthMessage(error instanceof Error ? error.message : "Sign-in didn't finish.");
+    }
+  }
   return (
     <>
       <ul className="ios-group">
@@ -1509,9 +1602,43 @@ function SubscriptionsPanel() {
               <strong>Import</strong>
               <button className="text-btn" type="button" onClick={() => setImportOpen(false)}>Done</button>
             </div>
-            <ImportSubscriptions existing={lib.subs} onAdd={lib.updateSubs} onToast={lib.showToast} bare showExport={false} />
+            <ImportSubscriptions
+              existing={lib.subs}
+              onAdd={lib.updateSubs}
+              onToast={lib.showToast}
+              bare
+              showExport={false}
+              accounts={accounts}
+              oauth={oauth}
+              autoImport={autoImport}
+              onRequestSignIn={(site) => {
+                setPhase("idle");
+                setAuth(null);
+                setAuthMessage("");
+                imported.current = "";
+                setSignInFor(site);
+              }}
+            />
           </div>
         </div>
+      )}
+      {signInFor && (
+        <SignInSheet
+          platform={signInFor}
+          oauth={oauth}
+          oauthReady
+          auth={auth}
+          phase={phase}
+          message={authMessage}
+          onClose={() => { setSignInFor(null); setPhase("idle"); }}
+          onDevice={() => beginSignIn(signInFor, "device")}
+          onOAuth={() => beginSignIn(signInFor, "oauth")}
+          onPeerTube={connectPeerTube}
+          onFollow={(channel) => {
+            if (!lib.subs.some((item) => item.source === channel.source && item.id === channel.id)) lib.updateSubs([{ ...channel, notify: true }, ...lib.subs]);
+          }}
+          onNotify={() => undefined}
+        />
       )}
     </>
   );

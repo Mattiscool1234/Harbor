@@ -1,9 +1,10 @@
-import { useState } from "react";
-import type { ChannelRef, PlatformId } from "../shared/types";
+import { useEffect, useState } from "react";
+import type { AccountStatus, ChannelRef, PlatformId } from "../shared/types";
 import { PLATFORM_LABEL, PLATFORMS } from "../shared/types";
 import { api } from "./api";
 import { Glyph, PlatformIcon } from "./icons";
-import { channelKey, exportSubscriptions, parseSubscriptionText } from "./sub-import";
+import { channelFromInput, channelKey, exportSubscriptions, parseSubscriptionText } from "./sub-import";
+import type { OAuthFlags } from "./sign-in";
 
 export function ImportSubscriptions({
   existing,
@@ -12,6 +13,10 @@ export function ImportSubscriptions({
   platform,
   bare = false,
   showExport = true,
+  accounts = [],
+  oauth = { google: false, twitch: false, kick: false },
+  autoImport = null,
+  onRequestSignIn,
 }: {
   existing: ChannelRef[];
   onAdd: (channels: ChannelRef[]) => void;
@@ -19,43 +24,113 @@ export function ImportSubscriptions({
   platform?: PlatformId;
   bare?: boolean;
   showExport?: boolean;
+  accounts?: AccountStatus[];
+  oauth?: OAuthFlags;
+  /** Set after a sign-in sheet succeeds so the one-tap import runs on its own. */
+  autoImport?: { site: PlatformId; n: number } | null;
+  onRequestSignIn?: (platform: PlatformId) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [note, setNote] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<PlatformId | null>(null);
   const [bells, setBells] = useState(true);
   const [rows, setRows] = useState<{ channel: ChannelRef; picked: boolean; duplicate: boolean }[]>([]);
+  const [previewFrom, setPreviewFrom] = useState<string>("");
   const [paste, setPaste] = useState("");
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteNote, setPasteNote] = useState("");
+  const [fileNote, setFileNote] = useState("");
+  const [adding, setAdding] = useState<PlatformId | null>(null);
+  const [draft, setDraft] = useState("");
+  const [siteNote, setSiteNote] = useState<Partial<Record<PlatformId, string>>>({});
+  const sites = platform ? [platform] : [...PLATFORMS];
 
-  function show(channels: ChannelRef[], message = "") {
+  function show(channels: ChannelRef[], from: string, message = "") {
     const owned = new Set(existing.map(channelKey));
     setRows(channels.map((channel) => {
       const duplicate = owned.has(channelKey(channel));
       return { channel, duplicate, picked: !duplicate };
     }));
-    setNote(message || (channels.length ? `${channels.length} channel${channels.length === 1 ? "" : "s"} ready to review.` : "Nothing new to add."));
+    setPreviewFrom(from);
+    if (message) {
+      if (from === "paste") setPasteNote(message);
+      else if (from === "file") setFileNote(message);
+      else setSiteNote((current) => ({ ...current, [from]: message }));
+    }
     setOpen(true);
   }
 
-  async function fromAccount(platform: PlatformId) {
-    setBusy(true);
-    setNote("");
+  async function fromAccount(site: PlatformId) {
+    setBusy(site);
+    setSiteNote((current) => ({ ...current, [site]: "" }));
     try {
-      const data = await api.follows(platform);
-      show(data.channels || [], data.message || "");
+      const data = await api.follows(site);
+      const channels = data.channels || [];
+      if (!channels.length) {
+        setRows([]);
+        setSiteNote((current) => ({ ...current, [site]: data.message || `No ${PLATFORM_LABEL[site]} follows came back.` }));
+        return;
+      }
+      show(channels, site, data.message || `${channels.length} ready to review.`);
     } catch (error) {
       setRows([]);
-      setNote(error instanceof Error ? error.message : "Couldn't import those follows.");
-      setOpen(true);
+      setSiteNote((current) => ({ ...current, [site]: error instanceof Error ? error.message : "Couldn't import those follows." }));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
 
+  useEffect(() => {
+    if (autoImport) void fromAccount(autoImport.site);
+  }, [autoImport?.n]);
+
+  function signedIn(site: PlatformId) {
+    return accounts.some((account) => account.platform === site && account.status !== "expired");
+  }
+
+  function accountImport(site: PlatformId) {
+    if (site === "youtube" || site === "peertube") return true;
+    if (site === "twitch") return oauth.twitch;
+    if (site === "kick") return oauth.kick;
+    return false;
+  }
+
+  function choose(site: PlatformId) {
+    setPasteNote("");
+    setFileNote("");
+    if (accountImport(site) && !signedIn(site)) {
+      if (onRequestSignIn) onRequestSignIn(site);
+      else setSiteNote((current) => ({ ...current, [site]: `Sign in to ${PLATFORM_LABEL[site]} on this profile first.` }));
+      return;
+    }
+    if (accountImport(site)) {
+      setAdding(null);
+      void fromAccount(site);
+      return;
+    }
+    setAdding((current) => (current === site ? null : site));
+    setDraft("");
+    setSiteNote((current) => ({ ...current, [site]: "" }));
+    setRows([]);
+  }
+
+  function previewDraft(site: PlatformId) {
+    const channels = draft.split(/\n+/).map((line) => channelFromInput(site, line.trim())).filter((item): item is ChannelRef => Boolean(item));
+    if (!channels.length) {
+      setRows([]);
+      setSiteNote((current) => ({ ...current, [site]: "Paste a channel link or name." }));
+      return;
+    }
+    show(channels, site, `${channels.length} ready to review.`);
+  }
+
   async function fromFile(file: File) {
-    const text = await file.text();
-    const parsed = parseSubscriptionText(text);
-    show(parsed.channels, parsed.note);
+    setFileNote("");
+    try {
+      const parsed = parseSubscriptionText(await file.text());
+      show(parsed.channels, "file", parsed.note || (parsed.channels.length ? `${parsed.channels.length} ready to review.` : "Nothing new to add."));
+    } catch {
+      setFileNote("Couldn't read that file.");
+    }
   }
 
   function addSelected() {
@@ -74,6 +149,8 @@ export function ImportSubscriptions({
     onAdd(next);
     onToast(`Added ${chosen.length} subscription${chosen.length === 1 ? "" : "s"}.`);
     setRows([]);
+    setAdding(null);
+    setDraft("");
     setOpen(false);
   }
 
@@ -87,6 +164,29 @@ export function ImportSubscriptions({
     URL.revokeObjectURL(url);
   }
 
+  const preview = rows.length > 0 && (
+    <div className="import-step">
+      <label className="spread">
+        <span>Bells for new channels</span>
+        <input type="checkbox" checked={bells} onChange={(event) => setBells(event.target.checked)} />
+      </label>
+      {rows.map((row) => (
+        <label key={channelKey(row.channel)} className="spread import-row">
+          <span>
+            <input
+              type="checkbox"
+              checked={row.picked}
+              disabled={row.duplicate}
+              onChange={(event) => setRows((current) => current.map((item) => channelKey(item.channel) === channelKey(row.channel) ? { ...item, picked: event.target.checked } : item))}
+            />{" "}
+            {row.channel.name} <span className="subline">{PLATFORM_LABEL[row.channel.source]}{row.duplicate ? " · already followed" : ""}</span>
+          </span>
+        </label>
+      ))}
+      <button className="primary account-cta" type="button" onClick={addSelected}>Add selected</button>
+    </div>
+  );
+
   return (
     <div className="stack">
       {!bare && (
@@ -97,64 +197,71 @@ export function ImportSubscriptions({
       )}
       {(open || bare) && (
         <div className="stack">
-          <p className="subline">One tap brings follows from a signed-in account. Or import a file, or paste channel links. Nothing is added until you confirm the list.</p>
-          <div className="row">
-            {(platform ? [platform] : PLATFORMS).map((item) => (
-              <button key={item} className="ghost" type="button" disabled={busy} onClick={() => fromAccount(item)}>
-                <PlatformIcon id={item} /> {PLATFORM_LABEL[item]}
-              </button>
+          <p className="section-label">One-tap from an account</p>
+          <ul className="ios-group">
+            {sites.map((site) => (
+              <li key={site}>
+                <button className="ios-row" type="button" disabled={busy === site} onClick={() => choose(site)}>
+                  <PlatformIcon id={site} />
+                  <span>{PLATFORM_LABEL[site]}</span>
+                  <span className="subline">{busy === site ? "Looking…" : accountImport(site) ? (signedIn(site) ? "Signed in" : "Sign in") : "Add channels"}</span>
+                </button>
+                {adding === site && (
+                  <div className="import-step">
+                    <p className="subline">Add {PLATFORM_LABEL[site]} channels</p>
+                    <textarea className="field import-box" aria-label={`${PLATFORM_LABEL[site]} channels`} placeholder="Channel names or links, one per line" value={draft} onChange={(event) => setDraft(event.target.value)} />
+                    {siteNote[site] && <p className="signin-bad" role="status">{siteNote[site]}</p>}
+                    <button className="primary account-cta" type="button" onClick={() => previewDraft(site)}>Preview</button>
+                    {previewFrom === site && preview}
+                  </div>
+                )}
+                {adding !== site && siteNote[site] && <p className="import-note" role="status">{siteNote[site]}</p>}
+                {adding !== site && previewFrom === site && preview}
+              </li>
             ))}
-          </div>
-          <label className="ghost" style={{ display: "inline-flex", alignItems: "center", alignSelf: "flex-start" }}>
-            Choose a file
-            <input
-              type="file"
-              accept=".csv,.opml,.xml,.json,text/csv,application/json,text/xml,text/x-opml"
-              hidden
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                event.target.value = "";
-                if (file) fromFile(file).catch(() => setNote("Couldn't read that file."));
-              }}
-            />
-          </label>
-          <p className="subline">Google Takeout subscriptions.csv, OPML, NewPipe, FreeTube, Grayjay, or a Harbor export.</p>
-          <textarea className="field import-box" value={paste} placeholder="Paste channel URLs, one per line" onChange={(event) => setPaste(event.target.value)} />
-          <button
-            className="ghost"
-            type="button"
-            onClick={() => {
-              const parsed = parseSubscriptionText(paste);
-              show(parsed.channels, parsed.note);
-            }}
-          >
-            Preview links
-          </button>
-          {note && <p className="subline">{note}</p>}
-          {rows.length > 0 && (
-            <>
-              <label className="spread">
-                <span>Turn on notification bells for imported channels</span>
-                <input type="checkbox" checked={bells} onChange={(event) => setBells(event.target.checked)} />
+          </ul>
+          <p className="section-label">From a file</p>
+          <ul className="ios-group">
+            <li>
+              <label className="ios-row">
+                <Glyph name="upload" />
+                <span>Choose a file</span>
+                <input
+                  type="file"
+                  accept=".csv,.opml,.xml,.json,text/csv,application/json,text/xml,text/x-opml"
+                  hidden
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) void fromFile(file);
+                  }}
+                />
               </label>
-              <div className="import-list">
-                {rows.map((row) => (
-                  <label key={channelKey(row.channel)} className="spread import-row">
-                    <span>
-                      <input
-                        type="checkbox"
-                        checked={row.picked}
-                        disabled={row.duplicate}
-                        onChange={(event) => setRows((current) => current.map((item) => channelKey(item.channel) === channelKey(row.channel) ? { ...item, picked: event.target.checked } : item))}
-                      />{" "}
-                      {row.channel.name} <span className="subline">{PLATFORM_LABEL[row.channel.source]}{row.duplicate ? " · already followed" : ""}</span>
-                    </span>
-                  </label>
-                ))}
-              </div>
-              <button className="primary account-cta" type="button" onClick={addSelected}>Add selected</button>
-            </>
-          )}
+              <p className="import-note">Takeout CSV, OPML, NewPipe, FreeTube, Grayjay, or a Harbor export.</p>
+              {fileNote && <p className="import-note" role="status">{fileNote}</p>}
+              {previewFrom === "file" && preview}
+            </li>
+          </ul>
+          <p className="section-label">Paste links</p>
+          <ul className="ios-group">
+            <li>
+              <button className="ios-row" type="button" onClick={() => setPasteOpen((value) => !value)}>
+                <span>Paste links</span>
+                <span className="chev" aria-hidden="true">{pasteOpen ? "▾" : "›"}</span>
+              </button>
+              {pasteOpen && (
+                <div className="import-step">
+                  <textarea className="field import-box" aria-label="Channel links" value={paste} placeholder="One channel link per line" onChange={(event) => setPaste(event.target.value)} />
+                  {pasteNote && <p className="import-note" role="status">{pasteNote}</p>}
+                  <button className="primary account-cta" type="button" onClick={() => {
+                    const parsed = parseSubscriptionText(paste);
+                    show(parsed.channels, "paste", parsed.note || (parsed.channels.length ? `${parsed.channels.length} ready to review.` : "No channel links were found."));
+                  }}>Preview</button>
+                  {previewFrom === "paste" && preview}
+                </div>
+              )}
+            </li>
+          </ul>
         </div>
       )}
     </div>
