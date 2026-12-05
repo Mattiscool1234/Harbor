@@ -1,0 +1,1425 @@
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { Link, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import QRCode from "qrcode";
+import type { AccountStatus, AuthStart, ChannelInfo, ChannelRef, HistoryEntry, LibraryBackup, PlatformAccountInfo, PlatformId, UserSettings, VideoDetails, VideoItem } from "../shared/types";
+import { PLATFORM_LABEL, PLATFORMS } from "../shared/types";
+import { formatViews, formatWhen } from "../shared/time";
+import { api } from "./api";
+import { setProfileHeader } from "./api";
+import {
+  SPONSOR_CATEGORIES,
+  backupOf,
+  createProfile,
+  defaultSettings,
+  dismissedInstall,
+  dismissInstall,
+  enabledPlatforms,
+  entryFromVideo,
+  findHistory,
+  hashPin,
+  isWatched,
+  loadHistory,
+  loadLater,
+  loadProfiles,
+  loadSettings,
+  loadSubs,
+  mergeBackup,
+  progressOf,
+  saveHistory,
+  saveLater,
+  saveProfiles,
+  saveSettings,
+  saveSubs,
+  type Profile,
+} from "./library";
+import { Player } from "./player";
+import { askToKeep, cancelDownload, deleteDownload, downloadChoices, listDownloads, openLocal, pauseDownload, resumeDownload, saveToDevice, startDownload, storageReport, subscribeDownloads, type DownloadItem } from "./downloads";
+import { loadVault, selectAccountLocal } from "./vault";
+
+type Toast = { text: string; action?: { label: string; run: () => void } } | null;
+
+export function App() {
+  const navigate = useNavigate();
+  const offlineRouted = useRef(false);
+  const [offline, setOffline] = useState(typeof navigator !== "undefined" ? !navigator.onLine : false);
+  const [gate, setGate] = useState<"loading" | "waking" | "locked" | "ready">(typeof navigator !== "undefined" && !navigator.onLine ? "ready" : "loading");
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [pinAsk, setPinAsk] = useState<Profile | null>(null);
+  const [settings, setSettings] = useState<UserSettings>(defaultSettings());
+  const [subs, setSubs] = useState<ChannelRef[]>([]);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [later, setLater] = useState<HistoryEntry[]>([]);
+  const [toast, setToast] = useState<Toast>(null);
+  const [reauth, setReauth] = useState<string | null>(null);
+  const [switcher, setSwitcher] = useState(false);
+
+  useEffect(() => {
+    let cancel = false;
+    const boot = async () => {
+      if (!navigator.onLine) {
+        setOffline(true);
+        setGate("ready");
+        return;
+      }
+      let healthy = false;
+      try {
+        healthy = (await api.health()).ok;
+      } catch {
+        healthy = false;
+      }
+      if (!healthy && !cancel) setGate("waking");
+      for (let attempt = 0; !healthy && attempt < 24 && !cancel; attempt++) {
+        if (!navigator.onLine) {
+          setOffline(true);
+          setGate("ready");
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        try {
+          healthy = (await api.health()).ok;
+        } catch {
+          healthy = false;
+        }
+      }
+      if (cancel) return;
+      if (!healthy) {
+        setOffline(true);
+        setGate("ready");
+        return;
+      }
+      try {
+        const status = await api.status();
+        setOffline(false);
+        setGate(status.unlocked ? "ready" : "locked");
+      } catch {
+        setOffline(true);
+        setGate("ready");
+      }
+    };
+    boot();
+    const onLock = () => {
+      if (navigator.onLine) setGate("locked");
+    };
+    const onRe = (event: Event) => setReauth((event as CustomEvent<string>).detail || "youtube");
+    const onOff = () => {
+      setOffline(true);
+      setGate((current) => (current === "loading" || current === "waking" ? "ready" : current));
+    };
+    const onOn = () => {
+      setOffline(false);
+      flushQueuedWatches();
+    };
+    window.addEventListener("harbor-locked", onLock);
+    window.addEventListener("harbor-reauth", onRe);
+    window.addEventListener("offline", onOff);
+    window.addEventListener("online", onOn);
+    return () => {
+      cancel = true;
+      window.removeEventListener("harbor-locked", onLock);
+      window.removeEventListener("harbor-reauth", onRe);
+      window.removeEventListener("offline", onOff);
+      window.removeEventListener("online", onOn);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (gate !== "ready") return;
+    const list = loadProfiles();
+    setProfiles(list);
+    const picked = localStorage.getItem("harbor.lastProfile") || sessionStorage.getItem("harbor.picked");
+    const found = list.find((item) => item.id === picked);
+    if (found && !found.pinHash) choose(found, list);
+    else if (list.length === 1 && !list[0].pinHash) choose(list[0], list);
+  }, [gate]);
+
+  function choose(next: Profile, list = profiles) {
+    setProfile(next);
+    setPinAsk(null);
+    sessionStorage.setItem("harbor.picked", next.id);
+    localStorage.setItem("harbor.lastProfile", next.id);
+    setProfileHeader(next.id);
+    setSettings(loadSettings(next.id));
+    setSubs(loadSubs(next.id));
+    setHistory(loadHistory(next.id));
+    setLater(loadLater(next.id));
+    setProfiles(list);
+  }
+
+  function updateSettings(next: UserSettings) {
+    if (!profile) return;
+    setSettings(next);
+    saveSettings(profile.id, next);
+  }
+  function updateSubs(next: ChannelRef[]) {
+    if (!profile) return;
+    setSubs(next);
+    saveSubs(profile.id, next);
+  }
+  function updateHistory(next: HistoryEntry[]) {
+    if (!profile) return;
+    setHistory(next);
+    saveHistory(profile.id, next);
+  }
+  function updateLater(next: HistoryEntry[]) {
+    if (!profile) return;
+    setLater(next);
+    saveLater(profile.id, next);
+  }
+
+  const showToast = useCallback((text: string, action?: Toast extends null ? never : NonNullable<Toast>["action"]) => {
+    setToast({ text, action });
+    window.setTimeout(() => setToast(null), 4200);
+  }, []);
+
+  useEffect(() => {
+    if (!offline || gate !== "ready" || offlineRouted.current) return;
+    offlineRouted.current = true;
+    navigate("/downloads", { replace: true });
+  }, [offline, gate, navigate]);
+
+  if (gate === "loading" || gate === "waking") {
+    return (
+      <div className="gate">
+        <div className="gate-card">
+          <p className="section-label">Harbor</p>
+          <h1>{gate === "waking" ? "Waking up" : "Opening"}</h1>
+          <p className="note">
+            {gate === "waking"
+              ? "The free server sleeps when nobody is using it. This usually takes less than a minute."
+              : "Checking the server."}
+          </p>
+          <button className="ghost" type="button" onClick={() => { setOffline(true); setGate("ready"); }}>
+            View downloads on this device
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (gate === "locked") return <Passcode onUnlock={() => setGate("ready")} />;
+  if (!profile) {
+    return (
+      <ProfileDoor
+        profiles={profiles}
+        pinAsk={pinAsk}
+        onCreate={(name) => {
+          const next = createProfile(name);
+          const list = loadProfiles();
+          choose(next, list);
+        }}
+        onPick={(item) => (item.pinHash ? setPinAsk(item) : choose(item))}
+        onPin={async (pin) => {
+          if (!pinAsk) return;
+          const hash = await hashPin(pin, pinAsk.id);
+          if (hash !== pinAsk.pinHash) {
+            showToast("That PIN isn't right.");
+            return;
+          }
+          choose(pinAsk);
+        }}
+      />
+    );
+  }
+
+  const library = {
+    profile,
+    profiles,
+    settings,
+    subs,
+    history,
+    later,
+    updateSettings,
+    updateSubs,
+    updateHistory,
+    updateLater,
+    showToast,
+    openSwitcher: () => setSwitcher(true),
+    refreshProfiles: () => setProfiles(loadProfiles()),
+  };
+
+  return (
+    <LibraryContext.Provider value={library}>
+      <div className="app">
+        <Sidebar />
+        <button className="avatar-fab" type="button" aria-label={`Switch from ${profile.name}`} onClick={() => setSwitcher(true)}>
+          <span className="swatch" style={{ background: profile.color }}>{profile.name.slice(0, 1)}</span>
+        </button>
+        <div className="main">
+          {offline && <p className="warning">Offline. Saved videos on this device still play. Watched marks stay here and sync when you're back online.</p>}
+          {reauth && (
+            <div className="reauth">
+              Please sign in to {PLATFORM_LABEL[reauth as PlatformId] || reauth} again. Your other sites are fine.{" "}
+              <Link to="/settings" onClick={() => setReauth(null)}>Open settings</Link>
+            </div>
+          )}
+          <Routes>
+            <Route path="/" element={<Home />} />
+            <Route path="/live" element={<Live />} />
+            <Route path="/search" element={<SearchPage />} />
+            <Route path="/library" element={<LibraryPage />} />
+            <Route path="/downloads" element={<DownloadsPage />} />
+            <Route path="/downloads/play/:id" element={<OfflineWatch />} />
+            <Route path="/history" element={<HistoryPage />} />
+            <Route path="/later" element={<LaterPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/guide" element={<GuidePage />} />
+            <Route path="/watch/:source/:id" element={<WatchPage />} />
+            <Route path="/channel/:source/:id" element={<ChannelPage />} />
+            <Route path="/sync" element={<SyncPage />} />
+            <Route path="*" element={<Home />} />
+          </Routes>
+          {switcher && (
+            <Switcher
+              onClose={() => setSwitcher(false)}
+              onPickProfile={(item) => {
+                setSwitcher(false);
+                if (item.id === profile.id) return;
+                if (item.pinHash) {
+                  setPinAsk(item);
+                  setProfile(null);
+                } else {
+                  choose(item);
+                }
+              }}
+            />
+          )}
+          {toast && (
+            <div className="toast" role="status">
+              <span>{toast.text}</span>
+              {toast.action && (
+                <button type="button" onClick={toast.action.run}>
+                  {toast.action.label}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+        <TabBar />
+      </div>
+    </LibraryContext.Provider>
+  );
+}
+
+interface LibraryBag {
+  profile: Profile;
+  profiles: Profile[];
+  settings: UserSettings;
+  subs: ChannelRef[];
+  history: HistoryEntry[];
+  later: HistoryEntry[];
+  updateSettings: (s: UserSettings) => void;
+  updateSubs: (s: ChannelRef[]) => void;
+  updateHistory: (s: HistoryEntry[]) => void;
+  updateLater: (s: HistoryEntry[]) => void;
+  showToast: (text: string) => void;
+  openSwitcher: () => void;
+  refreshProfiles: () => void;
+}
+const LibraryContext = createContext<LibraryBag | null>(null);
+function useLibrary() {
+  const value = useContext(LibraryContext);
+  if (!value) throw new Error("Library missing");
+  return value;
+}
+
+function Passcode({ onUnlock }: { onUnlock: () => void }) {
+  const [value, setValue] = useState("");
+  const [error, setError] = useState("");
+  return (
+    <div className="gate">
+      <form
+        className="gate-card"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          try {
+            await api.unlock(value);
+            onUnlock();
+          } catch (err) {
+            setError(err instanceof Error ? err.message : "Try again");
+          }
+        }}
+      >
+        <p className="section-label">Harbor</p>
+        <h1>Family passcode</h1>
+        <p className="note">This keeps strangers from using the video proxy. You'll only type it once on this device, until someone changes it.</p>
+        <input className="field" type="password" autoFocus value={value} onChange={(event) => setValue(event.target.value)} placeholder="Passcode" />
+        {error && <p className="warning">{error}</p>}
+        <button className="primary" type="submit">Continue</button>
+      </form>
+    </div>
+  );
+}
+
+function ProfileDoor({
+  profiles,
+  pinAsk,
+  onCreate,
+  onPick,
+  onPin,
+}: {
+  profiles: Profile[];
+  pinAsk: Profile | null;
+  onCreate: (name: string) => void;
+  onPick: (profile: Profile) => void;
+  onPin: (pin: string) => void;
+}) {
+  const [name, setName] = useState("");
+  const [pin, setPin] = useState("");
+  return (
+    <div className="gate">
+      <div className="gate-card">
+        <p className="section-label">Harbor</p>
+        <h1>{pinAsk ? `PIN for ${pinAsk.name}` : profiles.length ? "Who's watching?" : "What should we call you?"}</h1>
+        {pinAsk ? (
+          <form
+            className="stack"
+            onSubmit={(event) => {
+              event.preventDefault();
+              onPin(pin);
+            }}
+          >
+            <input className="field" inputMode="numeric" value={pin} onChange={(event) => setPin(event.target.value)} placeholder="PIN" />
+            <button className="primary" type="submit">Open</button>
+          </form>
+        ) : (
+          <>
+            {profiles.length > 0 && (
+              <div className="people">
+                {profiles.map((item) => (
+                  <button key={item.id} className="person" type="button" onClick={() => onPick(item)}>
+                    <div className="swatch" style={{ background: item.color, margin: "0 auto 8px" }}>{item.name.slice(0, 1)}</div>
+                    {item.name}
+                  </button>
+                ))}
+              </div>
+            )}
+            <form
+              className="stack"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (name.trim()) onCreate(name);
+              }}
+            >
+              <input className="field" value={name} onChange={(event) => setName(event.target.value)} placeholder={profiles.length ? "Add a person" : "Your name"} />
+              <button className="primary" type="submit">{profiles.length ? "Add person" : "Continue"}</button>
+            </form>
+            <p className="note">Each person keeps their own follows, history, and sign-ins. Sign-ins stay on this device and are never put in a backup file.</p>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Icon({ name }: { name: string }) {
+  const common = { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8 };
+  if (name === "home") return <svg {...common}><path d="M4 11.5 12 4l8 7.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z" /></svg>;
+  if (name === "live") return <svg {...common}><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none" /><path d="M7 8a7 7 0 0 0 0 8M17 8a7 7 0 0 1 0 8" /></svg>;
+  if (name === "search") return <svg {...common}><circle cx="11" cy="11" r="6" /><path d="m16 16 4 4" /></svg>;
+  if (name === "download") return <svg {...common}><path d="M12 4v10M8 10l4 4 4-4M5 19h14" /></svg>;
+  return <svg {...common}><path d="M6 7h12M6 12h12M6 17h8" /></svg>;
+}
+
+function Sidebar() {
+  const { profile, openSwitcher } = useLibrary();
+  return (
+    <aside className="sidebar">
+      <p className="brand">Harb<i>o</i>r</p>
+      <NavLink to="/" end>Home</NavLink>
+      <NavLink to="/live">Live</NavLink>
+      <NavLink to="/search">Search</NavLink>
+      <NavLink to="/downloads">Downloads</NavLink>
+      <NavLink to="/library">Library</NavLink>
+      <div className="spacer" />
+      <NavLink to="/settings">Settings</NavLink>
+      <NavLink to="/guide">Add to Home Screen</NavLink>
+      <button className="linkish" type="button" onClick={openSwitcher}>
+        <span className="swatch" style={{ background: profile.color, width: 28, height: 28, fontSize: 13 }}>{profile.name.slice(0, 1)}</span>
+        {profile.name}
+      </button>
+    </aside>
+  );
+}
+
+function TabBar() {
+  return (
+    <nav className="tabbar">
+      <NavLink to="/" end><Icon name="home" />Home</NavLink>
+      <NavLink to="/live"><Icon name="live" />Live</NavLink>
+      <NavLink to="/search"><Icon name="search" />Search</NavLink>
+      <NavLink to="/downloads"><Icon name="download" />Downloads</NavLink>
+      <NavLink to="/library"><Icon name="library" />Library</NavLink>
+    </nav>
+  );
+}
+
+function Header({ title, back }: { title: string; back?: boolean }) {
+  const navigate = useNavigate();
+  const idx = (window.history.state && window.history.state.idx) || 0;
+  return (
+    <div className="topbar">
+      {back && (
+        <button className="icon-btn back-btn" type="button" onClick={() => (idx > 0 ? navigate(-1) : navigate("/"))} aria-label="Back">
+          ‹ Back
+        </button>
+      )}
+      <h1>{title}</h1>
+    </div>
+  );
+}
+
+function Chips({ value, onChange }: { value: PlatformId | "all"; onChange: (value: PlatformId | "all") => void }) {
+  const { settings } = useLibrary();
+  const enabled = enabledPlatforms(settings);
+  return (
+    <div className="chips" role="tablist">
+      <button className={`chip ${value === "all" ? "on" : ""}`} type="button" onClick={() => onChange("all")}>All</button>
+      {enabled.map((platform) => (
+        <button key={platform} className={`chip ${value === platform ? "on" : ""}`} type="button" onClick={() => onChange(platform)}>
+          {PLATFORM_LABEL[platform]}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Cards({ items }: { items: VideoItem[] }) {
+  const { history } = useLibrary();
+  if (!items.length) return <p className="empty">Nothing here yet.</p>;
+  return (
+    <div className="cards">
+      {items.map((item) => {
+        const watched = isWatched(history, item.source, item.id);
+        const progress = progressOf(history, item.source, item.id);
+        const href = item.id.startsWith("channel~") ? `/channel/${item.source}/${encodeURIComponent(item.id.slice(8))}` : `/watch/${item.source}/${encodeURIComponent(item.id)}`;
+        return (
+          <article className="card" key={`${item.source}:${item.id}`}>
+            <Link to={href} className="thumb">
+              {item.thumbnail && <img src={item.thumbnail} alt="" referrerPolicy="no-referrer" />}
+              {item.live && <span className="livepill">LIVE</span>}
+              {!item.live && item.durationText && <span className="dur">{item.durationText}</span>}
+              <span className={`badge ${item.source}`}>{PLATFORM_LABEL[item.source]}</span>
+              {watched && <span className="watchedtag">Watched</span>}
+              {!watched && progress > 0.02 && (
+                <span className="watchedbar"><b style={{ width: `${Math.round(progress * 100)}%` }} /></span>
+              )}
+            </Link>
+            <div className="meta">
+              <Link to={href} className="title">{item.title}</Link>
+              <Link className="by" to={`/channel/${item.source}/${encodeURIComponent(item.channel.id)}`}>{item.channel.name}</Link>
+              <div className="subline">{[item.live ? item.viewText : item.viewText || formatViews(item.viewCount), item.publishedText || formatWhen(item.publishedAt)].filter(Boolean).join(" · ")}</div>
+            </div>
+          </article>
+        );
+      })}
+    </div>
+  );
+}
+
+function Home() {
+  const { settings, subs, history } = useLibrary();
+  const [items, setItems] = useState<VideoItem[]>([]);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [filter, setFilter] = useState<PlatformId | "all">("all");
+  const [loading, setLoading] = useState(true);
+  const platforms = enabledPlatforms(settings).join(",");
+  const subKey = subs.map((item) => `${item.source}:${item.id}`).join(",");
+  useEffect(() => {
+    let stop = false;
+    setLoading(true);
+    const refresh = () => {
+      api.home(enabledPlatforms(settings), subs.map((item) => ({ source: item.source, id: item.id })))
+        .then((data) => {
+          if (stop) return;
+          setItems(data.items);
+          setWarnings(data.warnings || []);
+        })
+        .catch(() => undefined)
+        .finally(() => setLoading(false));
+    };
+    refresh();
+    window.addEventListener("harbor-refresh", refresh);
+    return () => {
+      stop = true;
+      window.removeEventListener("harbor-refresh", refresh);
+    };
+  }, [platforms, subKey]);
+  const visible = items.filter((item) => (filter === "all" || item.source === filter) && !(settings.hideWatched && isWatched(history, item.source, item.id)));
+  const resume = history.filter((item) => !item.completed && item.positionSec > 8).slice(0, 8);
+  return (
+    <>
+      <Header title="Home" />
+      {!dismissedInstall() && <InstallBanner />}
+      <Chips value={filter} onChange={setFilter} />
+      {resume.length > 0 && filter === "all" && (
+        <>
+          <div className="section-label">Continue</div>
+          <div className="continue">
+            {resume.map((item) => (
+              <Link key={`${item.source}:${item.id}`} to={`/watch/${item.source}/${encodeURIComponent(item.id)}`} className="card">
+                <div className="thumb">{item.thumbnail && <img src={item.thumbnail} alt="" referrerPolicy="no-referrer" />}<span className={`badge ${item.source}`}>{PLATFORM_LABEL[item.source]}</span></div>
+                <div className="meta"><div className="title">{item.title}</div></div>
+              </Link>
+            ))}
+          </div>
+        </>
+      )}
+      {warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
+      {loading && !items.length ? <p className="empty">Gathering videos…</p> : <Cards items={visible} />}
+    </>
+  );
+}
+
+function Live() {
+  const { settings } = useLibrary();
+  const [items, setItems] = useState<VideoItem[]>([]);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [filter, setFilter] = useState<PlatformId | "all">("all");
+  const platforms = enabledPlatforms(settings).join(",");
+  useEffect(() => {
+    api.live(enabledPlatforms(settings)).then((data) => {
+      setItems(data.items);
+      setWarnings(data.warnings || []);
+    }).catch(() => undefined);
+  }, [platforms]);
+  const visible = items.filter((item) => filter === "all" || item.source === filter);
+  return (
+    <>
+      <Header title="Live" />
+      <Chips value={filter} onChange={setFilter} />
+      {warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
+      <Cards items={visible} />
+    </>
+  );
+}
+
+function SearchPage() {
+  const { settings } = useLibrary();
+  const [params, setParams] = useSearchParams();
+  const q = params.get("q") || "";
+  const [items, setItems] = useState<VideoItem[]>([]);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [filter, setFilter] = useState<PlatformId | "all">("all");
+  const platforms = enabledPlatforms(settings).join(",");
+  useEffect(() => {
+    if (q.trim().length < 2) {
+      setItems([]);
+      return;
+    }
+    const handle = window.setTimeout(() => {
+      api.search(q.trim(), enabledPlatforms(settings)).then((data) => {
+        setItems(data.items);
+        setWarnings(data.warnings || []);
+      }).catch(() => undefined);
+    }, 250);
+    return () => window.clearTimeout(handle);
+  }, [q, platforms]);
+  const visible = items.filter((item) => filter === "all" || item.source === filter);
+  return (
+    <>
+      <Header title="Search" />
+      <input className="searchbox" value={q} placeholder="Search every site that's turned on" onChange={(event) => setParams(event.target.value ? { q: event.target.value } : {}, { replace: true })} />
+      <div style={{ height: 12 }} />
+      <Chips value={filter} onChange={setFilter} />
+      {warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
+      {q.trim().length >= 2 && <Cards items={visible} />}
+    </>
+  );
+}
+
+function WatchPage() {
+  const { source = "", id = "" } = useParams();
+  const videoId = decodeURIComponent(id);
+  const lib = useLibrary();
+  const [details, setDetails] = useState<VideoDetails | null>(null);
+  const [error, setError] = useState("");
+  const [theater, setTheater] = useState(false);
+  const navigate = useNavigate();
+  useEffect(() => {
+    setDetails(null);
+    setError("");
+    api.video(source, videoId).then(setDetails).catch((err) => setError(err instanceof Error ? err.message : "Couldn't open that video"));
+  }, [source, videoId]);
+  const onProgress = useCallback((position: number, duration: number, completed: boolean) => {
+    if (!details) return;
+    const next = entryFromVideo(details, position, completed);
+    next.durationSec = duration || details.durationSec;
+    const items = loadHistory(lib.profile.id).filter((item) => !(item.source === next.source && item.id === next.id));
+    items.unshift(next);
+    lib.updateHistory(items);
+    if (details.source === "youtube" || details.source === "twitch" || details.source === "kick") {
+      const videoKey = details.id.startsWith("live~") ? details.channel.id : details.id;
+      if (!navigator.onLine) queueWatch(details.source, videoKey, position);
+      else api.watchPing(details.source, videoKey, position).catch(() => queueWatch(details.source, videoKey, position));
+    }
+  }, [details, lib.profile.id]);
+  const startAt = findHistory(lib.history, source, videoId);
+  const subscribed = lib.subs.some((item) => item.source === source && item.id === details?.channel.id);
+  const saved = lib.later.some((item) => item.source === source && item.id === videoId);
+  return (
+    <>
+      <Header title="" back />
+      {error && <p className="warning">{error}</p>}
+      {details && (
+        <div className={`watch-layout ${theater ? "theater" : ""}`}>
+          <Player
+            details={details}
+            startAt={startAt && !startAt.completed ? startAt.positionSec : 0}
+            skipSeconds={lib.settings.skipSeconds}
+            sponsorModes={lib.settings.sponsor}
+            theater={theater}
+            onTheater={() => setTheater((value) => !value)}
+            onProgress={onProgress}
+          />
+          <div className="watch-copy">
+            {details.warning && <p className="warning">{details.warning}</p>}
+            <h2 style={{ margin: "8px 0" }}>{details.title}</h2>
+            <div className="spread">
+              <Link className="row" to={`/channel/${details.source}/${encodeURIComponent(details.channel.id)}`}>
+                <span className={`badge ${details.source}`} style={{ position: "static" }}>{PLATFORM_LABEL[details.source]}</span>
+                <strong>{details.channel.name}</strong>
+              </Link>
+              <div className="row">
+                <button
+                  className={subscribed ? "ghost" : "primary"}
+                  type="button"
+                  onClick={() => {
+                    const next = subscribed
+                      ? lib.subs.filter((item) => !(item.source === details.source && item.id === details.channel.id))
+                      : [...lib.subs, details.channel];
+                    lib.updateSubs(next);
+                    lib.showToast(subscribed ? "Removed from subscriptions" : "Subscribed on this device");
+                  }}
+                >
+                  {subscribed ? "Subscribed" : "Subscribe"}
+                </button>
+                <button
+                  className="ghost"
+                  type="button"
+                  onClick={() => {
+                    const entry = entryFromVideo(details);
+                    lib.updateLater(saved ? lib.later.filter((item) => !(item.source === details.source && item.id === details.id)) : [entry, ...lib.later]);
+                  }}
+                >
+                  {saved ? "Saved" : "Watch later"}
+                </button>
+                <button className="ghost" type="button" onClick={() => shareCurrent(details, lib.showToast)}>Share</button>
+              </div>
+            </div>
+            <DownloadBar details={details} profileId={lib.profile.id} onMessage={lib.showToast} />
+            {details.description && <p className="desc">{details.description.slice(0, 1200)}</p>}
+          </div>
+          <div className="related">
+            <div className="section-label">Up next</div>
+            <Cards items={details.related} />
+          </div>
+        </div>
+      )}
+      <button className="text-btn" type="button" onClick={() => navigate("/")}>Home</button>
+    </>
+  );
+}
+
+async function shareCurrent(details: VideoDetails, toast: (text: string) => void) {
+  const url = `${location.origin}/watch/${details.source}/${encodeURIComponent(details.id)}`;
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: details.title, text: details.title, url });
+      return;
+    } catch (error) {
+      if ((error as Error).name === "AbortError") return;
+    }
+  }
+  try {
+    await navigator.clipboard.writeText(url);
+    toast("Link copied");
+  } catch {
+    toast(url);
+  }
+}
+
+function ChannelPage() {
+  const { source = "", id = "" } = useParams();
+  const channelId = decodeURIComponent(id);
+  const lib = useLibrary();
+  const [info, setInfo] = useState<(ChannelInfo & { items: VideoItem[] }) | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    api.channel(source, channelId).then(setInfo).catch((err) => setError(err instanceof Error ? err.message : "Couldn't open that channel"));
+  }, [source, channelId]);
+  const subscribed = lib.subs.some((item) => item.source === source && item.id === channelId);
+  return (
+    <>
+      <Header title={info?.channel.name || "Channel"} back />
+      {error && <p className="warning">{error}</p>}
+      {info && (
+        <>
+          <div className="channel-head spread">
+            <div className="row">
+              <div className="avatar" style={{ background: "#333" }}>{info.channel.avatar ? <img src={info.channel.avatar} alt="" referrerPolicy="no-referrer" /> : info.channel.name.slice(0, 1)}</div>
+              <div>
+                <strong>{info.channel.name}</strong>
+                <div className="subline">{PLATFORM_LABEL[info.channel.source]} {info.subscriberText ? `· ${info.subscriberText}` : ""} {info.live ? "· Live now" : ""}</div>
+              </div>
+            </div>
+            <button
+              className={subscribed ? "ghost" : "primary"}
+              type="button"
+              onClick={() => lib.updateSubs(subscribed ? lib.subs.filter((item) => !(item.source === info.channel.source && item.id === info.channel.id)) : [...lib.subs, info.channel])}
+            >
+              {subscribed ? "Subscribed" : "Subscribe"}
+            </button>
+          </div>
+          {info.live && (
+            <p><Link to={`/watch/${info.live.source}/${encodeURIComponent(info.live.id)}`}>Watch live: {info.live.title}</Link></p>
+          )}
+          <Cards items={info.items} />
+        </>
+      )}
+    </>
+  );
+}
+
+function LibraryPage() {
+  const lib = useLibrary();
+  return (
+    <>
+      <Header title="Library" />
+      <div className="stack">
+        <Link className="panel spread" to="/history"><span>History</span><span className="subline">{lib.history.length}</span></Link>
+        <Link className="panel spread" to="/later"><span>Watch later</span><span className="subline">{lib.later.length}</span></Link>
+        <div className="panel">
+          <div className="spread"><strong>Subscriptions</strong><span className="subline">On this device</span></div>
+          {lib.subs.length === 0 && <p className="subline">Subscribe from a channel and their new videos join the home feed.</p>}
+          {lib.subs.map((sub) => (
+            <div className="spread" key={`${sub.source}:${sub.id}`} style={{ padding: "8px 0" }}>
+              <Link to={`/channel/${sub.source}/${encodeURIComponent(sub.id)}`}>{sub.name} <span className="subline">{PLATFORM_LABEL[sub.source]}</span></Link>
+              <button className="text-btn" type="button" onClick={() => lib.updateSubs(lib.subs.filter((item) => !(item.source === sub.source && item.id === sub.id)))}>Remove</button>
+            </div>
+          ))}
+        </div>
+        <Link className="panel" to="/settings">Settings, sign-in, and backups</Link>
+      </div>
+    </>
+  );
+}
+
+function HistoryPage() {
+  const lib = useLibrary();
+  return (
+    <>
+      <Header title="History" back />
+      <button className="ghost" type="button" onClick={() => lib.updateHistory([])}>Clear history</button>
+      <div className="stack" style={{ marginTop: 12 }}>
+        {lib.history.map((item) => (
+          <Link className="list-row" key={`${item.source}:${item.id}`} to={`/watch/${item.source}/${encodeURIComponent(item.id)}`}>
+            {item.thumbnail ? <img src={item.thumbnail} alt="" referrerPolicy="no-referrer" /> : <span />}
+            <span>
+              <strong>{item.title}</strong>
+              <div className="subline">{item.channelName} · {item.completed ? "Watched" : `${Math.round(item.positionSec)}s in`}</div>
+            </span>
+            <span className={`badge ${item.source}`} style={{ position: "static" }}>{PLATFORM_LABEL[item.source]}</span>
+          </Link>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function LaterPage() {
+  const lib = useLibrary();
+  return (
+    <>
+      <Header title="Watch later" back />
+      {lib.later.map((item) => (
+        <div className="list-row" key={`${item.source}:${item.id}`}>
+          <Link to={`/watch/${item.source}/${encodeURIComponent(item.id)}`}>{item.thumbnail ? <img src={item.thumbnail} alt="" referrerPolicy="no-referrer" /> : <span />}</Link>
+          <Link to={`/watch/${item.source}/${encodeURIComponent(item.id)}`}><strong>{item.title}</strong><div className="subline">{item.channelName}</div></Link>
+          <button className="text-btn" type="button" onClick={() => lib.updateLater(lib.later.filter((entry) => !(entry.source === item.source && entry.id === item.id)))}>Remove</button>
+        </div>
+      ))}
+    </>
+  );
+}
+
+function SettingsPage() {
+  const lib = useLibrary();
+  const [accounts, setAccounts] = useState<AccountStatus[]>([]);
+  const [platformInfo, setPlatformInfo] = useState<PlatformAccountInfo[]>([]);
+  const [auth, setAuth] = useState<AuthStart | null>(null);
+  const [platform, setPlatform] = useState<PlatformId | null>(null);
+  const [pendingAccount, setPendingAccount] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [qr, setQr] = useState("");
+  const [pin, setPin] = useState("");
+  const [params] = useSearchParams();
+  useEffect(() => {
+    loadVault(lib.profile.id).then((rows) => setAccounts(rows as AccountStatus[])).catch(() => undefined);
+    if (!navigator.onLine) return;
+    api.accounts().then((data) => {
+      setAccounts(data.accounts);
+      setPlatformInfo(data.platforms);
+    }).catch(() => undefined);
+    const ticket = params.get("kick");
+    if (ticket && ticket !== "retry") {
+      api.claimKick(ticket).then(() => api.accounts()).then((data) => setAccounts(data.accounts)).catch(() => undefined);
+    }
+  }, [lib.profile.id]);
+  useEffect(() => {
+    if (!auth || auth.mode !== "device" || !platform || !pendingAccount) return;
+    const timer = window.setInterval(async () => {
+      const result = await api.pollAuth(platform, pendingAccount).catch(() => null);
+      if (result?.done) {
+        window.clearInterval(timer);
+        setAuth(null);
+        lib.showToast(result.message);
+        const data = await api.accounts();
+        setAccounts(data.accounts);
+        window.dispatchEvent(new Event("harbor-refresh"));
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [auth, platform, pendingAccount]);
+  const fileName = `harbor-${lib.profile.name.replace(/\s+/g, "-").toLowerCase()}.json`;
+  return (
+    <>
+      <Header title="Settings" back />
+      <div className="stack">
+        <section className="panel stack">
+          <strong>Sites in the mixed feed</strong>
+          <p className="subline">Home, search, and live use every site that's on. Chips can narrow a list, and All is the default.</p>
+          {PLATFORMS.map((item) => (
+            <label key={item} className="spread">
+              <span>{PLATFORM_LABEL[item]}</span>
+              <input
+                type="checkbox"
+                checked={lib.settings.platforms[item]}
+                onChange={(event) => lib.updateSettings({ ...lib.settings, platforms: { ...lib.settings.platforms, [item]: event.target.checked } })}
+              />
+            </label>
+          ))}
+        </section>
+        <section className="panel stack">
+          <strong>Skip buttons</strong>
+          <label className="spread">
+            Seconds
+            <select value={lib.settings.skipSeconds} onChange={(event) => lib.updateSettings({ ...lib.settings, skipSeconds: Number(event.target.value) })}>
+              {[5, 10, 15, 30].map((seconds) => <option key={seconds} value={seconds}>{seconds}</option>)}
+            </select>
+          </label>
+          <p className="subline">Double-tap the left or right of the picture, or use the buttons. On a keyboard: J and L.</p>
+        </section>
+        <section className="panel stack">
+          <strong>SponsorBlock</strong>
+          <p className="subline">YouTube only. Segments show as marks on the bar. Auto-skip can be undone.</p>
+          {SPONSOR_CATEGORIES.map((category) => (
+            <label key={category.id} className="spread">
+              <span><i style={{ background: category.color, width: 10, height: 10, display: "inline-block", borderRadius: 99, marginRight: 8 }} />{category.label}</span>
+              <select
+                value={lib.settings.sponsor[category.id] || "off"}
+                onChange={(event) => lib.updateSettings({ ...lib.settings, sponsor: { ...lib.settings.sponsor, [category.id]: event.target.value as UserSettings["sponsor"][string] } })}
+              >
+                <option value="auto">Auto-skip</option>
+                <option value="button">Skip button</option>
+                <option value="off">Off</option>
+              </select>
+            </label>
+          ))}
+        </section>
+        <section className="panel">
+          <label className="spread">
+            <span>Hide watched videos in the home feed</span>
+            <input type="checkbox" checked={lib.settings.hideWatched} onChange={(event) => lib.updateSettings({ ...lib.settings, hideWatched: event.target.checked })} />
+          </label>
+        </section>
+        <section className="panel stack">
+          <strong>Signed-in accounts</strong>
+          <p className="subline">You can keep more than one YouTube, Twitch, or Kick login. Tap your picture to switch. The others stay signed in. Each person on this device has their own list, and nobody else's logins are used.</p>
+          {platformInfo.map((info) => (
+            <div key={info.platform} className="stack" style={{ borderTop: "1px solid var(--line)", paddingTop: 10 }}>
+              <strong>{PLATFORM_LABEL[info.platform]}</strong>
+              <p className="subline">{info.note}</p>
+              <p className="subline">{info.session}</p>
+              {accounts.filter((account) => account.platform === info.platform).map((account) => (
+                <div className="spread" key={account.id}>
+                  <span>{account.selected ? "In use · " : ""}{account.name || "Signed in"}{account.status === "expired" ? " · please sign in again" : ""}</span>
+                  <button className="text-btn" type="button" onClick={async () => {
+                    await api.logout(account.platform, account.id);
+                    setAccounts((await api.accounts()).accounts);
+                  }}>Sign out</button>
+                </div>
+              ))}
+              <button
+                className="ghost"
+                type="button"
+                onClick={async () => {
+                  const accountId = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+                  const started = await api.startAuth(info.platform, accountId);
+                  setPlatform(info.platform);
+                  setPendingAccount(started.accountId || accountId);
+                  setAuth(started);
+                  if (started.mode === "redirect" && started.verificationUrl) location.href = started.verificationUrl;
+                }}
+              >
+                Add a {PLATFORM_LABEL[info.platform]} account
+              </button>
+            </div>
+          ))}
+          {auth?.mode === "device" && (
+            <div className="panel">
+              <p>{auth.message}</p>
+              <p><a href={auth.verificationUrl} target="_blank" rel="noreferrer">{auth.verificationUrl}</a></p>
+              <code>{auth.userCode}</code>
+            </div>
+          )}
+          {auth?.mode === "unavailable" && <p className="warning">{auth.message}</p>}
+        </section>
+        <section className="panel stack">
+          <strong>Move this profile to another device</strong>
+          <p className="subline">The file and the short code include subscriptions, history, watch later, and settings. They do not include YouTube, Twitch, or Kick sign-in.</p>
+          <div className="row">
+            <button
+              className="ghost"
+              type="button"
+              onClick={() => {
+                const blob = new Blob([JSON.stringify(backupOf(lib.profile.id), null, 2)], { type: "application/json" });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = url;
+                link.download = fileName;
+                link.click();
+                URL.revokeObjectURL(url);
+              }}
+            >
+              Export file
+            </button>
+            <label className="ghost" style={{ display: "inline-flex", alignItems: "center" }}>
+              Import file
+              <input
+                type="file"
+                accept="application/json"
+                hidden
+                onChange={async (event) => {
+                  const file = event.target.files?.[0];
+                  if (!file) return;
+                  const backup = JSON.parse(await file.text()) as LibraryBackup;
+                  mergeBackup(lib.profile.id, backup);
+                  lib.updateSettings(loadSettings(lib.profile.id));
+                  lib.updateSubs(loadSubs(lib.profile.id));
+                  lib.updateHistory(loadHistory(lib.profile.id));
+                  lib.updateLater(loadLater(lib.profile.id));
+                  lib.showToast("Imported");
+                }}
+              />
+            </label>
+          </div>
+          <button
+            className="primary"
+            type="button"
+            onClick={async () => {
+              const result = await api.syncCreate(backupOf(lib.profile.id));
+              setCode(result.code);
+              const url = `${location.origin}/sync?code=${result.code}`;
+              setQr(await QRCode.toDataURL(url, { margin: 1, width: 280 }));
+            }}
+          >
+            Make a sync code
+          </button>
+          {code && (
+            <div>
+              <code>{code}</code>
+              <p className="subline">Good for 15 minutes, one use. The other person must already know the family passcode.</p>
+              {qr && <img className="qr" src={qr} alt="Sync code QR" />}
+            </div>
+          )}
+        </section>
+        <section className="panel stack">
+          <strong>PIN for {lib.profile.name}</strong>
+          <p className="subline">Optional. Stops someone else on this device from opening this profile with one tap. It is not a substitute for separate phones.</p>
+          <div className="row">
+            <input className="field" value={pin} onChange={(event) => setPin(event.target.value)} placeholder="4 or more digits" />
+            <button
+              className="ghost"
+              type="button"
+              onClick={async () => {
+                if (pin.trim().length < 4) return;
+                const hash = await hashPin(pin.trim(), lib.profile.id);
+                const list = loadProfiles().map((item) => (item.id === lib.profile.id ? { ...item, pinHash: hash } : item));
+                saveProfiles(list);
+                lib.refreshProfiles();
+                setPin("");
+                lib.showToast("PIN saved");
+              }}
+            >
+              Save PIN
+            </button>
+            <button
+              className="text-btn"
+              type="button"
+              onClick={() => {
+                const list = loadProfiles().map((item) => (item.id === lib.profile.id ? { ...item, pinHash: undefined } : item));
+                saveProfiles(list);
+                lib.refreshProfiles();
+                lib.showToast("PIN removed");
+              }}
+            >
+              Remove PIN
+            </button>
+          </div>
+        </section>
+        <section className="panel stack">
+          <strong>Family passcode</strong>
+          <p className="subline">The passcode lives with whoever hosts Harbor, in the FAMILY_PASSCODE setting. Change that phrase and restart Harbor. Every device asks for the new phrase once. Subscriptions, history, and sign-ins stay. To also wipe saved sign-ins, change SESSION_PEPPER and restart. That is separate from the passcode.</p>
+          <Link to="/guide">How to add Harbor to a home screen</Link>
+          <button className="ghost" type="button" onClick={() => shareApp(lib.showToast)}>Share Harbor</button>
+        </section>
+      </div>
+    </>
+  );
+}
+
+async function shareApp(toast: (text: string) => void) {
+  const url = location.origin;
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: "Harbor", text: "Videos, one app.", url });
+      return;
+    } catch (error) {
+      if ((error as Error).name === "AbortError") return;
+    }
+  }
+  await navigator.clipboard.writeText(url).catch(() => undefined);
+  toast("Link copied");
+}
+
+function GuidePage() {
+  return (
+    <>
+      <Header title="Add to Home Screen" back />
+      <div className="stack">
+        <section className="panel stack">
+          <strong>iPhone and iPad</strong>
+          <p>1. Open Harbor in Safari. Chrome on the iPhone cannot add a home-screen app.</p>
+          <p>2. Tap Share, the square with the arrow.</p>
+          <p>3. Tap Add to Home Screen, then Add.</p>
+          <p>4. Open Harbor from the home screen. It fills the screen, including the area around the notch.</p>
+          <p>5. Enter the family passcode once. Turn the iPad or drag Split View: a wide pane gets the sidebar, a narrow pane gets the bottom tabs.</p>
+        </section>
+        <section className="panel stack">
+          <strong>A computer</strong>
+          <p>Chrome and Edge show an install icon in the address bar. Safari on a Mac can use File, then Add to Dock, on recent systems. Firefox plays Harbor in the tab; it doesn't install it the same way.</p>
+          <p>Keyboard, when you're not typing in a box: space or K play and pause, J and L skip, arrow keys seek and change volume, F full screen, T theater.</p>
+        </section>
+        <button className="primary" type="button" onClick={() => shareApp(() => undefined)}>Share the link</button>
+      </div>
+    </>
+  );
+}
+
+function SyncPage() {
+  const [params] = useSearchParams();
+  const code = (params.get("code") || "").toUpperCase();
+  const lib = useLibrary();
+  const [message, setMessage] = useState(code ? `Add this backup to ${lib.profile.name}?` : "Enter a sync code");
+  const [manual, setManual] = useState(code);
+  return (
+    <>
+      <Header title="Sync" back />
+      <form
+        className="stack panel"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          try {
+            const result = await api.syncClaim(manual.trim());
+            mergeBackup(lib.profile.id, result.payload as LibraryBackup);
+            lib.updateSettings(loadSettings(lib.profile.id));
+            lib.updateSubs(loadSubs(lib.profile.id));
+            lib.updateHistory(loadHistory(lib.profile.id));
+            lib.updateLater(loadLater(lib.profile.id));
+            setMessage("Added to this profile.");
+          } catch (error) {
+            setMessage(error instanceof Error ? error.message : "That code didn't work");
+          }
+        }}
+      >
+        <p>{message}</p>
+        <input className="field" value={manual} onChange={(event) => setManual(event.target.value.toUpperCase())} placeholder="Code" />
+        <button className="primary" type="submit">Add to {lib.profile.name}</button>
+      </form>
+    </>
+  );
+}
+
+function Switcher({ onClose, onPickProfile }: { onClose: () => void; onPickProfile: (profile: Profile) => void }) {
+  const lib = useLibrary();
+  const [accounts, setAccounts] = useState<AccountStatus[]>([]);
+  const [name, setName] = useState("");
+  useEffect(() => {
+    loadVault(lib.profile.id).then((rows) => setAccounts(rows as AccountStatus[])).catch(() => undefined);
+    if (navigator.onLine) api.accounts().then((data) => setAccounts(data.accounts)).catch(() => undefined);
+  }, [lib.profile.id]);
+  const sites: PlatformId[] = ["youtube", "twitch", "kick"];
+  return (
+    <div className="sheet-backdrop" onClick={onClose}>
+      <div className="sheet stack" onClick={(event) => event.stopPropagation()} role="dialog" aria-label="Switch person or account">
+        <div className="spread">
+          <strong>Switch</strong>
+          <button className="text-btn" type="button" onClick={onClose}>Close</button>
+        </div>
+        <div className="section-label">People</div>
+        <div className="people">
+          {lib.profiles.map((item) => (
+            <button key={item.id} className="person" type="button" onClick={() => onPickProfile(item)}>
+              <div className="swatch" style={{ background: item.color, margin: "0 auto 8px" }}>{item.name.slice(0, 1)}</div>
+              {item.name}{item.id === lib.profile.id ? " · now" : ""}
+            </button>
+          ))}
+        </div>
+        <form className="row" onSubmit={(event) => {
+          event.preventDefault();
+          if (!name.trim()) return;
+          const next = createProfile(name);
+          lib.refreshProfiles();
+          onPickProfile(next);
+        }}>
+          <input className="field" value={name} onChange={(event) => setName(event.target.value)} placeholder="Add a person" />
+          <button className="ghost" type="submit">Add</button>
+        </form>
+        <div className="section-label">Accounts for {lib.profile.name}</div>
+        <p className="subline">Choosing one does not sign the others out. Watches and followed channels from the site use the account marked in use. Harbor's own history and follows stay with {lib.profile.name}.</p>
+        {sites.map((site) => {
+          const rows = accounts.filter((account) => account.platform === site);
+          return (
+            <div key={site} className="stack">
+              <strong>{PLATFORM_LABEL[site]}</strong>
+              {rows.length === 0 && <p className="subline">None yet. Add one in Settings.</p>}
+              {rows.map((account) => (
+                <button
+                  key={account.id}
+                  className={`account-pick ${account.selected ? "on" : ""}`}
+                  type="button"
+                  onClick={async () => {
+                    if (account.status === "expired") {
+                      onClose();
+                      return;
+                    }
+                    await selectAccountLocal(lib.profile.id, account.id);
+                    setAccounts((await loadVault(lib.profile.id)) as AccountStatus[]);
+                    window.dispatchEvent(new Event("harbor-refresh"));
+                    lib.showToast(`${PLATFORM_LABEL[site]} is now ${account.name || "the other account"}`);
+                    onClose();
+                  }}
+                >
+                  {account.selected ? "In use · " : "Use · "}{account.name || "Signed in"}{account.status === "expired" ? " · sign in again in Settings" : ""}
+                </button>
+              ))}
+            </div>
+          );
+        })}
+        <Link to="/settings" onClick={onClose}>Add or remove an account</Link>
+      </div>
+    </div>
+  );
+}
+
+function DownloadBar({ details, profileId, onMessage }: { details: VideoDetails; profileId: string; onMessage: (text: string) => void }) {
+  const choices = downloadChoices(details);
+  const [choice, setChoice] = useState(choices[0]?.id || "");
+  if (details.live) return <p className="subline">Live streams aren't saved for the plane. Download the video after it becomes a past broadcast.</p>;
+  if (!choices.length) return <p className="subline">This site didn't give Harbor a file or stream to save.</p>;
+  return (
+    <div className="row">
+      <select aria-label="Download quality" value={choice} onChange={(event) => setChoice(event.target.value)}>
+        {choices.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+      </select>
+      <button
+        className="ghost"
+        type="button"
+        onClick={() => {
+          const picked = choices.find((item) => item.id === choice) || choices[0];
+          startDownload({
+            profileId,
+            source: details.source,
+            videoId: details.id,
+            title: details.title,
+            channelName: details.channel.name,
+            thumbnail: details.thumbnail,
+            quality: picked.label,
+            audioOnly: picked.audioOnly,
+            url: picked.url,
+            proxyUrl: picked.proxyUrl,
+            mime: picked.mime,
+            hls: picked.hls,
+            durationSec: details.durationSec,
+          }).then(() => onMessage("Download started. Open Downloads to watch progress.")).catch((error) => onMessage(error instanceof Error ? error.message : "Download didn't start"));
+        }}
+      >
+        Download
+      </button>
+    </div>
+  );
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function DownloadsPage() {
+  const lib = useLibrary();
+  const [items, setItems] = useState<DownloadItem[]>([]);
+  const [used, setUsed] = useState(0);
+  const [quota, setQuota] = useState<number | undefined>();
+  const [kept, setKept] = useState(false);
+  const refresh = useCallback(() => {
+    listDownloads(lib.profile.id).then(setItems).catch(() => undefined);
+    storageReport(lib.profile.id).then((report) => {
+      setUsed(report.used);
+      setQuota(report.quota);
+      setKept(report.persisted);
+    }).catch(() => undefined);
+  }, [lib.profile.id]);
+  useEffect(() => {
+    refresh();
+    return subscribeDownloads(refresh);
+  }, [refresh]);
+  return (
+    <>
+      <Header title="Downloads" />
+      <div className="stack">
+        <p className="note">
+          Saved videos stay on this device for {lib.profile.name}, even on a plane. On an iPhone, iOS can delete a website's files when storage is low, especially in a browser tab or Private Browsing. Adding Harbor to the home screen and asking to keep downloads gives them the best chance. Apple does not promise they will stay forever.
+        </p>
+        <div className="spread">
+          <span>{formatBytes(used)} saved here{quota ? ` · about ${formatBytes(quota)} allowed for this site` : ""}</span>
+          <button className="ghost" type="button" onClick={async () => setKept(await askToKeep())}>{kept ? "Keeping downloads" : "Ask to keep downloads"}</button>
+        </div>
+        {items.length === 0 && <p className="empty">Nothing saved yet. Open a video and tap Download.</p>}
+        {items.map((item) => (
+          <div className="panel stack" key={item.id}>
+            <div className="spread">
+              <strong>{item.title}</strong>
+              <span className={`badge ${item.source}`} style={{ position: "static" }}>{PLATFORM_LABEL[item.source as PlatformId] || item.source}</span>
+            </div>
+            <p className="subline">{item.quality} · {formatBytes(item.bytes)}{item.total ? ` of ${formatBytes(item.total)}` : ""} · {item.status}{item.segmentCount > 1 ? ` · piece ${item.segmentIndex}/${item.segmentCount}` : ""}</p>
+            {item.error && <p className="warning">{item.error}</p>}
+            <div className="row">
+              {item.status === "done" && <Link className="primary" style={{ display: "inline-flex", alignItems: "center", padding: "0 12px" }} to={`/downloads/play/${encodeURIComponent(item.id)}`}>Play</Link>}
+              {item.status === "downloading" && <button className="ghost" type="button" onClick={() => pauseDownload(item)}>Pause</button>}
+              {item.status === "paused" && <button className="ghost" type="button" onClick={() => resumeDownload(item)}>Resume</button>}
+              {item.status === "done" && <button className="ghost" type="button" onClick={() => saveToDevice(item).catch(() => lib.showToast("Couldn't hand the file to the phone."))}>Save to device</button>}
+              <button className="text-btn" type="button" onClick={() => cancelDownload(item)}>Delete</button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function OfflineWatch() {
+  const { id = "" } = useParams();
+  const lib = useLibrary();
+  const [item, setItem] = useState<DownloadItem | null>(null);
+  const [url, setUrl] = useState("");
+  const [mime, setMime] = useState("");
+  const [missing, setMissing] = useState(false);
+  useEffect(() => {
+    let revoke = "";
+    listDownloads(lib.profile.id).then(async (rows) => {
+      const found = rows.find((row) => row.id === decodeURIComponent(id));
+      if (!found || found.status !== "done") {
+        setMissing(true);
+        return;
+      }
+      setItem(found);
+      const local = await openLocal(found);
+      revoke = local.url;
+      setUrl(local.url);
+      setMime(local.mime);
+    }).catch(() => setMissing(true));
+    return () => {
+      if (revoke) URL.revokeObjectURL(revoke);
+    };
+  }, [id, lib.profile.id]);
+  const onProgress = useCallback((position: number, duration: number, completed: boolean) => {
+    if (!item) return;
+    const next = entryFromVideo({
+      source: item.source as PlatformId,
+      id: item.videoId,
+      title: item.title,
+      thumbnail: item.thumbnail,
+      channel: { source: item.source as PlatformId, id: item.videoId, name: item.channelName },
+    }, position, completed);
+    next.durationSec = duration || item.durationSec;
+    const items = loadHistory(lib.profile.id).filter((entry) => !(entry.source === next.source && entry.id === next.id));
+    items.unshift(next);
+    lib.updateHistory(items);
+    if (!navigator.onLine) queueWatch(item.source, item.videoId, position);
+    else api.watchPing(item.source, item.videoId, position).catch(() => queueWatch(item.source, item.videoId, position));
+  }, [item, lib]);
+  if (missing) return <><Header title="Download" back /><p className="empty">That saved video isn't on this device.</p></>;
+  if (!item || !url) return <><Header title="Download" back /><p className="empty">Opening the saved video…</p></>;
+  const start = findHistory(lib.history, item.source, item.videoId);
+  return (
+    <>
+      <Header title="" back />
+      <Player
+        details={{
+          source: item.source as PlatformId,
+          id: item.videoId,
+          title: item.title,
+          thumbnail: item.thumbnail,
+          durationSec: item.durationSec,
+          channel: { source: item.source as PlatformId, id: item.channelName, name: item.channelName },
+          streams: [],
+          related: [],
+        }}
+        sourceUrl={url}
+        sourceMime={mime}
+        startAt={start && !start.completed ? start.positionSec : 0}
+        skipSeconds={lib.settings.skipSeconds}
+        sponsorModes={lib.settings.sponsor}
+        theater={false}
+        onTheater={() => undefined}
+        onProgress={onProgress}
+      />
+      <h2>{item.title}</h2>
+      <p className="subline">{item.channelName} · saved on this device</p>
+    </>
+  );
+}
+
+function queueWatch(source: string, videoId: string, position: number) {
+  const key = "harbor.pendingWatches";
+  const list = JSON.parse(localStorage.getItem(key) || "[]") as { source: string; videoId: string; position: number }[];
+  const next = list.filter((item) => !(item.source === source && item.videoId === videoId));
+  next.push({ source, videoId, position });
+  localStorage.setItem(key, JSON.stringify(next.slice(-80)));
+}
+
+function flushQueuedWatches() {
+  const key = "harbor.pendingWatches";
+  const list = JSON.parse(localStorage.getItem(key) || "[]") as { source: string; videoId: string; position: number }[];
+  if (!list.length) return;
+  localStorage.removeItem(key);
+  for (const item of list) {
+    api.watchPing(item.source, item.videoId, item.position).catch(() => queueWatch(item.source, item.videoId, item.position));
+  }
+}
+
+function InstallBanner() {
+  const [, bump] = useState(0);
+  return (
+    <div className="install-banner note" style={{ marginBottom: 12 }}>
+      <div className="spread">
+        <span>On an iPhone or iPad, use Safari's Share button, then Add to Home Screen.</span>
+        <button className="text-btn" type="button" onClick={() => { dismissInstall(); bump((n) => n + 1); }}>Hide</button>
+      </div>
+      <Link to="/guide">Full steps</Link>
+    </div>
+  );
+}
+
