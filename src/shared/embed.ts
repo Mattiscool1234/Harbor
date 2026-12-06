@@ -5,8 +5,9 @@ export function routeEmbed(source: string, id: string): EmbedTarget | null {
   if (source === "youtube" && /^[a-zA-Z0-9_-]{6,}$/.test(id)) {
     return { provider: "youtube", kind: "video", id };
   }
-  if (source === "rumble" && /^v[0-9a-z]+$/i.test(id)) {
-    return { provider: "rumble", kind: "video", id };
+  if (source === "rumble") {
+    const embedId = id.split("~")[0];
+    if (/^v[0-9a-z]+$/i.test(embedId)) return { provider: "rumble", kind: "video", id: embedId };
   }
   if (source === "twitch" && id.startsWith("live~") && id.length > 5) {
     return { provider: "twitch", kind: "live", id: id.slice(5) };

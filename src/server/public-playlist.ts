@@ -22,7 +22,13 @@ export async function resolvePublicPlaylist(input: string): Promise<{ name: stri
 }
 
 async function rumblePlaylist(url: URL): Promise<{ name: string; items: PlaylistVideo[] }> {
-  const html = await rumbleGetText(url.toString(), 12000);
+  // Rumble's HTML is a Cloudflare challenge from this server and from the relay. Try it once, then say so.
+  let html = "";
+  try {
+    html = await rumbleGetText(url.toString(), 12000);
+  } catch {
+    throw new SourceError("Rumble's pages are blocking Harbor, so that playlist link can't be read from here.", "blocked");
+  }
   const title = html.match(/<title>([^<]+)<\/title>/i)?.[1]?.replace(/\s*[-|].*$/, "").trim() || "Rumble playlist";
   const items: PlaylistVideo[] = [];
   const seen = new Set<string>();

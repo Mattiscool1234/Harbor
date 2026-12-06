@@ -1,5 +1,6 @@
 /**
- * Harbor's fetch relay. Render's datacenter IP is blocked by Rumble and Kick.
+ * Harbor's fetch relay. Render's datacenter IP is blocked by Kick.
+ * Rumble HTML is also challenged from this worker, so Harbor searches Rumble another way.
  * Deploy this to the existing worker (harbor-rumble-relay) after changing the allowlist.
  *
  * Request: GET /?url=<encoded absolute url>
