@@ -13,6 +13,7 @@ import { proxyMedia, readMediaToken } from "./media.js";
 import { resolvePublicPlaylist } from "./public-playlist.js";
 import { pushConfigured, upsertPushDevice } from "./push-store.js";
 import { rankSearch } from "./search-rank.js";
+import { loadSubscriptionChannels, withTimeout } from "./subs-feed.js";
 import { byDate, dedupe, sourceFor, sources } from "./sources/index.js";
 import { finishKickLogin, kickPending } from "./sources/kick.js";
 import { youtubeComments } from "./sources/youtube.js";
@@ -186,67 +187,79 @@ app.post("/api/home", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { platforms?: string[]; subscriptions?: { source: PlatformId; id: string }[]; vault?: unknown };
   const vault = parseVault(body.vault);
   const enabled = platformsFrom(body.platforms);
-  const subs = (body.subscriptions || []).filter((item) => enabled.includes(item.source) && item.id).slice(0, 40);
+  const subs = (body.subscriptions || [])
+    .filter((item) => enabled.includes(item.source) && item.id)
+    .slice(0, 48)
+    .map((item) => ({ source: item.source, id: item.id, name: (item as { name?: string }).name }));
   const onlySubscriptions = Boolean((body as { onlySubscriptions?: boolean }).onlySubscriptions);
+  const trendingOnly = Boolean((body as { trendingOnly?: boolean }).trendingOnly);
   const warnings: string[] = [];
   const groups: VideoItem[][] = [];
 
-  const ctx = accountContext(c, "youtube", vault);
-  if (ctx && enabled.includes("youtube")) {
-    try {
-      const videos = await sources.youtube.accountSubscriptions?.(ctx);
-      if (videos?.length) groups.push(videos.map((item) => ({ ...item, followed: true })));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "";
-      if (/auth|expired|revoked|invalid_grant/i.test(message)) warnings.push("YouTube needs you to sign in again on this profile.");
-    }
-  }
-  const ptCtx = accountContext(c, "peertube", vault);
-  if (ptCtx && enabled.includes("peertube")) {
-    try {
-      const videos = await sources.peertube.accountSubscriptions?.(ptCtx);
-      if (videos?.length) groups.push(videos.map((item) => ({ ...item, followed: true })));
-    } catch {
-      /* follows are optional */
-    }
-  }
-  const twitchCtx = accountContext(c, "twitch", vault);
-  if (twitchCtx && enabled.includes("twitch")) {
-    try {
-      const videos = await sources.twitch.accountSubscriptions?.(twitchCtx);
-      if (videos?.length) groups.push(videos.map((item) => ({ ...item, followed: true })));
-    } catch {
-      /* follows are optional */
-    }
-  }
-
-  const subResults = await Promise.all(
-    subs.map(async (sub) => {
-      const source = sources[sub.source];
+  const accountFeeds = trendingOnly ? Promise.resolve([] as VideoItem[][]) : withTimeout((async () => {
+    const found: VideoItem[][] = [];
+    const ctx = accountContext(c, "youtube", vault);
+    if (ctx && enabled.includes("youtube") && !subs.length) {
       try {
-        const page = await source.channelVideos(sub.id);
-        return page.items.slice(0, 8).map((item) => ({ ...item, followed: true, channel: { ...item.channel, id: item.channel.id || sub.id } }));
+        const videos = await sources.youtube.accountSubscriptions?.(ctx);
+        if (videos?.length) found.push(videos.map((item) => ({ ...item, followed: true })));
       } catch (error) {
-        warnings.push(warningFrom(error, source.label));
-        return [] as VideoItem[];
+        const message = error instanceof Error ? error.message : "";
+        if (/auth|expired|revoked|invalid_grant/i.test(message)) warnings.push("YouTube needs you to sign in again on this profile.");
       }
-    }),
-  );
-  for (const items of subResults) if (items.length) groups.push(items);
+    }
+    const ptCtx = accountContext(c, "peertube", vault);
+    if (ptCtx && enabled.includes("peertube") && !subs.some((item) => item.source === "peertube")) {
+      try {
+        const videos = await sources.peertube.accountSubscriptions?.(ptCtx);
+        if (videos?.length) found.push(videos.map((item) => ({ ...item, followed: true })));
+      } catch {
+        /* follows are optional */
+      }
+    }
+    const twitchCtx = accountContext(c, "twitch", vault);
+    if (twitchCtx && enabled.includes("twitch") && !subs.some((item) => item.source === "twitch")) {
+      try {
+        const videos = await sources.twitch.accountSubscriptions?.(twitchCtx);
+        if (videos?.length) found.push(videos.map((item) => ({ ...item, followed: true })));
+      } catch {
+        /* follows are optional */
+      }
+    }
+    return found;
+  })(), 8000, [] as VideoItem[][]);
 
-  const trending = onlySubscriptions ? [] : await Promise.all(
+  const followed = trendingOnly
+    ? Promise.resolve({ items: [] as VideoItem[], failed: [], resolved: [] })
+    : loadSubscriptionChannels(subs, { concurrency: 8, timeoutMs: 7000 });
+  const [accountGroups, subFeed] = await Promise.all([accountFeeds, followed]);
+  groups.push(...accountGroups);
+  if (subFeed.items.length) groups.push(subFeed.items);
+  if (subFeed.failed.length) warnings.push("Some channels didn't load.");
+
+  const trending = onlySubscriptions ? [] : await withTimeout(Promise.all(
     enabled.map(async (id) => {
       try {
-        return (await sources[id].trending()).slice(0, 12);
+        return await withTimeout(sources[id].trending().then((items) => items.slice(0, 12)), 7000, [] as VideoItem[]);
       } catch (error) {
         warnings.push(warningFrom(error, sources[id].label));
         return [] as VideoItem[];
       }
     }),
-  );
+  ), 8000, [] as VideoItem[][]);
   groups.push(...trending.filter((items) => items.length));
   const items = byDate(dedupe(groups.flat())).slice(0, 80);
-  return c.json({ items, warnings: [...new Set(warnings)].slice(0, 4), vault: vaultDelta(vault) });
+  return c.json({ items, warnings: [...new Set(warnings)].slice(0, 4), vault: vaultDelta(vault), resolved: subFeed.resolved });
+});
+
+app.post("/api/subs-feed", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { channels?: { source?: string; id?: string; name?: string }[] };
+  const channels = (body.channels || [])
+    .map((item) => ({ source: String(item.source || "") as PlatformId, id: String(item.id || ""), name: item.name ? String(item.name) : undefined }))
+    .filter((item) => (PLATFORMS as readonly string[]).includes(item.source) && item.id)
+    .slice(0, 8);
+  const feed = await loadSubscriptionChannels(channels, { concurrency: 8, timeoutMs: 7000 });
+  return c.json(feed);
 });
 
 app.post("/api/search", async (c) => {

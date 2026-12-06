@@ -14,7 +14,7 @@ export function setProfileHeader(id: string) {
   profileHeader = id;
 }
 
-async function request<T>(path: string, body?: unknown, opts?: { vault?: boolean }): Promise<T> {
+async function request<T>(path: string, body?: unknown, opts?: { vault?: boolean; timeoutMs?: number }): Promise<T> {
   const payload = body && typeof body === "object" ? { ...(body as object) } : {};
   if (opts?.vault && profileHeader) {
     (payload as { vault?: unknown }).vault = await loadVault(profileHeader);
@@ -30,6 +30,7 @@ async function request<T>(path: string, body?: unknown, opts?: { vault?: boolean
         ...(profileHeader ? { "X-Harbor-Profile": profileHeader } : {}),
       },
       body: method === "GET" ? undefined : JSON.stringify(opts?.vault || body !== undefined ? payload : body),
+      signal: opts?.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined,
     });
   } catch {
     const error = new ApiError("Offline");
@@ -59,8 +60,16 @@ export const api = {
   health: () => fetch("/healthz", { cache: "no-store" }),
   status: () => request<{ unlocked: boolean }>("/api/family/status"),
   unlock: (passcode: string) => request<{ unlocked: boolean }>("/api/family/unlock", { passcode }),
-  home: (platforms: string[], subscriptions: { source: string; id: string }[], onlySubscriptions = false) =>
-    request<FeedResponse>("/api/home", { platforms, subscriptions, onlySubscriptions }, { vault: true }),
+  home: (platforms: string[], subscriptions: { source: string; id: string; name?: string }[], onlySubscriptions = false) =>
+    request<FeedResponse>("/api/home", { platforms, subscriptions, onlySubscriptions }, { vault: true, timeoutMs: 20000 }),
+  trending: (platforms: string[]) =>
+    request<FeedResponse>("/api/home", { platforms, subscriptions: [], trendingOnly: true }, { timeoutMs: 12000 }),
+  subsFeed: (channels: { source: string; id: string; name?: string }[], timeoutMs = 12000) =>
+    request<{ items: VideoItem[]; failed: { source: string; id: string; name?: string }[]; resolved: { source: string; from: string; to: string; name?: string }[] }>(
+      "/api/subs-feed",
+      { channels },
+      { timeoutMs },
+    ),
   pushKey: () => request<{ publicKey: string | null; configured: boolean }>("/api/push/key"),
   registerPush: (body: unknown) => request<{ stored: boolean; message?: string }>("/api/push/register", body),
   search: (q: string, platforms: string[]) => request<FeedResponse>("/api/search", { q, platforms }),

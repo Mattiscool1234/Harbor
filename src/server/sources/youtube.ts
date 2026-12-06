@@ -7,6 +7,7 @@ import { signMedia } from "../media.js";
 import { googleAuthUrl } from "../oauth-web.js";
 import type { AccountContext, SourceModule } from "./types.js";
 import { browseShape, collectSubscriptionChannels } from "./youtube-follows.js";
+import { youtubeChannelFeed } from "./youtube-rss.js";
 
 const instances = () =>
   (process.env.PIPED_INSTANCES || "https://api.piped.private.coffee")
@@ -247,26 +248,21 @@ export const youtube: SourceModule = {
     return { channel: channelRef(id, name, avatar), description };
   },
   async channelVideos(id) {
+    const feed = await youtubeChannelFeed(id);
+    if (feed.items.length) return { items: feed.items };
     try {
-      const data = await cached(`yt-channel:${id}`, 180_000, () => piped<Record<string, unknown>>(`/channel/${encodeURIComponent(id)}`));
+      const data = await cached(`yt-channel:${feed.resolvedId}`, 180_000, () => piped<Record<string, unknown>>(`/channel/${encodeURIComponent(feed.resolvedId)}`));
       const items = ((data.relatedStreams || []) as Record<string, unknown>[]).map(fromPiped).filter((item): item is VideoItem => Boolean(item));
       if (items.length) {
         for (const item of items) {
-          item.channel = channelRef(id, String(data.name || item.channel.name), data.avatarUrl ? String(data.avatarUrl) : item.channel.avatar);
+          item.channel = channelRef(feed.resolvedId, String(data.name || item.channel.name), data.avatarUrl ? String(data.avatarUrl) : item.channel.avatar);
         }
         return { items };
       }
     } catch {
-      /* innertube */
+      /* a channel page with no Piped videos still has the RSS result above */
     }
-    const yt = await tube();
-    const channel = await yt.getChannel(id);
-    const videos = await channel.getVideos();
-    const raw = (videos.videos || []) as unknown as Record<string, unknown>[];
-    const items = raw.map((node) => (node.content_id ? fromLockup(node) : fromInnertube(node))).filter((item): item is VideoItem => Boolean(item));
-    const title = textOf((channel as { metadata?: { title?: unknown } }).metadata?.title) || id;
-    for (const item of items) item.channel = channelRef(id, title);
-    return { items };
+    return { items: feed.items };
   },
   async startAuth(ctx, origin, method) {
     if (method === "oauth") {
