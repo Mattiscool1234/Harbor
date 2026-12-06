@@ -7,6 +7,7 @@ import { embedFrameSrc, embedSrcAt, routeEmbed } from "../shared/embed";
 import { currentChapter, linkTimestamps, parseChapters } from "../shared/chapters";
 import { formatViews, formatWhen } from "../shared/time";
 import { api } from "./api";
+import { useFollowedFeed } from "./subs-feed";
 import { setProfileHeader } from "./api";
 import {
   SPONSOR_CATEGORIES,
@@ -666,45 +667,49 @@ function Cards({ items, fresh, empty }: { items: VideoItem[]; fresh?: Set<string
 }
 
 function Home() {
-  const { settings, subs, history, profile } = useLibrary();
+  const { settings, subs, history, profile, updateSubs } = useLibrary();
   const [params, setParams] = useSearchParams();
   const q = params.get("q") || "";
   const searching = q.trim().length >= 2;
-  const [items, setItems] = useState<VideoItem[]>([]);
-  const [warnings, setWarnings] = useState<string[]>([]);
   const [searchItems, setSearchItems] = useState<VideoItem[]>([]);
   const [searchWarnings, setSearchWarnings] = useState<string[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const searchTicket = useRef(0);
   const [filter, setFilter] = useTabFilter("home");
   const [seenTick, setSeenTick] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const platforms = enabledPlatforms(settings).join(",");
-  const subKey = subs.map((item) => `${item.source}:${item.id}`).join(",");
-  const reloadFeed = useCallback(() => {
-    setLoading(true);
-    return api.home(enabledPlatforms(settings), subs.map((item) => ({ source: item.source, id: item.id })))
-      .then((data) => {
-        setItems(data.items);
-        setWarnings(data.warnings || []);
-        primeSeen(profile.id, data.items);
-      })
-      .catch(() => undefined)
-      .finally(() => setLoading(false));
-  }, [platforms, subKey, profile.id]);
+  const enabled = enabledPlatforms(settings);
+  const platforms = enabled.join(",");
+  const feedPlatforms = filter.platforms.length ? filter.platforms : enabled;
+  const feed = useFollowedFeed({
+    profileId: profile.id,
+    scope: "home",
+    subs,
+    platforms: feedPlatforms,
+    trending: true,
+    onResolved: (resolved) => {
+      const next = subs.map((sub) => {
+        const hit = resolved.find((row) => row.source === sub.source && row.from === sub.id);
+        return hit ? { ...sub, id: hit.to } : sub;
+      });
+      if (next.some((item, index) => item.id !== subs[index]?.id)) updateSubs(next);
+    },
+  });
+  const items = feed.items;
+  const warnings = feed.warnings;
+  const loading = feed.loading;
   useEffect(() => {
-    let stop = false;
-    reloadFeed();
-    const refresh = () => { if (!stop) void reloadFeed(); };
-    window.addEventListener("harbor-refresh", refresh);
+    if (feed.settled && items.length) primeSeen(profile.id, items);
+  }, [feed.settled, profile.id, items]);
+  useEffect(() => {
     const onSeen = () => setSeenTick((value) => value + 1);
+    const refresh = () => void feed.reload();
     window.addEventListener("harbor-seen", onSeen);
+    window.addEventListener("harbor-refresh", refresh);
     return () => {
-      stop = true;
-      window.removeEventListener("harbor-refresh", refresh);
       window.removeEventListener("harbor-seen", onSeen);
+      window.removeEventListener("harbor-refresh", refresh);
     };
-  }, [reloadFeed]);
+  }, [feed.reload]);
   useEffect(() => {
     if (!searching) {
       setSearchItems([]);
@@ -744,7 +749,7 @@ function Home() {
           setSearchItems(data.items);
           setSearchWarnings(data.warnings || []);
         });
-      } : reloadFeed} />
+      } : feed.reload} />
       <form className="search-wrap" onSubmit={(event) => event.preventDefault()}>
         <span className="glyph-search"><Glyph name="search" /></span>
         <input
@@ -771,6 +776,9 @@ function Home() {
         </>
       )}
       {(searching ? searchWarnings : warnings).map((warning) => <p className="warning" key={warning}>{warning}</p>)}
+      {!searching && feed.failed.length > 0 && (
+        <p className="warning">Some channels didn't load. <button className="text-btn" type="button" onClick={() => void feed.reload()}>Retry</button></p>
+      )}
       {searching && searchLoading && !searchItems.length ? <SkeletonCards /> : !searching && loading && !items.length ? <SkeletonCards /> : <Cards items={visible} fresh={fresh} empty={searching ? "No matches." : "Nothing in the feed yet."} />}
     </>
   );
@@ -821,52 +829,50 @@ function SearchPage() {
 }
 
 function SubscriptionsPage() {
-  const { settings, subs, history, profile, updateSubs, showToast } = useLibrary();
-  const [items, setItems] = useState<VideoItem[]>([]);
-  const [warnings, setWarnings] = useState<string[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { settings, subs, history, profile, updateSubs } = useLibrary();
   const [filter, setFilter] = useTabFilter("subscriptions");
   const [seenTick, setSeenTick] = useState(0);
-  const platforms = (filter.platforms.length ? filter.platforms : enabledPlatforms(settings)).join(",");
-  const subKey = subs.map((item) => `${item.source}:${item.id}`).join(",");
+  const platforms = filter.platforms.length ? filter.platforms : enabledPlatforms(settings);
+  const followed = subs.filter((item) => platforms.includes(item.source));
+  const feed = useFollowedFeed({
+    profileId: profile.id,
+    scope: "subs",
+    subs,
+    platforms,
+    trending: false,
+    onResolved: (resolved) => {
+      const next = subs.map((sub) => {
+        const hit = resolved.find((row) => row.source === sub.source && row.from === sub.id);
+        return hit ? { ...sub, id: hit.to } : sub;
+      });
+      if (next.some((item, index) => item.id !== subs[index]?.id)) updateSubs(next);
+    },
+  });
+  const items = feed.items;
   const visible = items.filter((item) => passesFeedFilters(item, filter, settings, settings.hideWatched && isWatched(history, item.source, item.id)));
   const fresh = useMemo(() => new Set(freshKeys(profile.id, items)), [profile.id, items, seenTick]);
   useEffect(() => {
     updateAppBadge(freshKeys(profile.id, items).length);
-  }, [profile.id, items, seenTick]);
-  const reload = useCallback(() => {
-    setLoading(true);
-    return api.home(platforms.split(",").filter(Boolean), subs.map((item) => ({ source: item.source, id: item.id })), true)
-      .then((data) => {
-        setItems(data.items);
-        setWarnings(data.warnings || []);
-        primeSeen(profile.id, data.items);
-      })
-      .catch(() => undefined)
-      .finally(() => setLoading(false));
-  }, [platforms, subKey, profile.id]);
+    if (feed.settled && items.length) primeSeen(profile.id, items);
+  }, [profile.id, items, seenTick, feed.settled]);
   useEffect(() => {
-    let stop = false;
-    void reload();
-    const refresh = () => { if (!stop) void reload(); };
-    window.addEventListener("harbor-refresh", refresh);
     const onSeen = () => setSeenTick((value) => value + 1);
     window.addEventListener("harbor-seen", onSeen);
-    return () => {
-      stop = true;
-      window.removeEventListener("harbor-refresh", refresh);
-      window.removeEventListener("harbor-seen", onSeen);
-    };
-  }, [reload]);
+    return () => window.removeEventListener("harbor-seen", onSeen);
+  }, []);
+  const sourceName = filter.platforms.length === 1 ? PLATFORM_LABEL[filter.platforms[0]] : "";
   return (
     <>
       <Header title="Subscriptions" />
-      <PullRefresh onRefresh={reload} />
+      <PullRefresh onRefresh={feed.reload} />
       <FilterBar value={filter} onChange={setFilter} />
-      {warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
-      {!loading && subs.length === 0 && items.length === 0 ? (
-        <EmptyState title="No channels yet." action={<Link className="ios-row" to="/library?tab=subscriptions">Import channels</Link>} />
-      ) : loading && !items.length ? <SkeletonCards /> : <Cards items={visible} fresh={fresh} empty="No videos from the channels you follow." />}
+      {feed.warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
+      {feed.failed.length > 0 && (
+        <p className="warning">Some channels didn't load. <button className="text-btn" type="button" onClick={() => void feed.reload()}>Retry</button></p>
+      )}
+      {!feed.loading && followed.length === 0 ? (
+        <EmptyState title={sourceName ? `No ${sourceName} channels yet.` : "No channels yet."} action={<Link className="ios-row" to="/library?tab=subscriptions">Import channels</Link>} />
+      ) : feed.loading && !items.length ? <SkeletonCards /> : <Cards items={visible} fresh={fresh} empty={feed.failed.length ? "Some channels didn't load." : "No videos from the channels you follow."} />}
     </>
   );
 }
