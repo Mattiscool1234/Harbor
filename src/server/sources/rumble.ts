@@ -1,6 +1,7 @@
 import type { VideoDetails, VideoItem } from "../../shared/types.js";
 import { SourceError, cached, fetchText } from "../http.js";
 import { relayText } from "../relay.js";
+import { searchRumbleWeb } from "./rumble-web.js";
 import type { SourceModule } from "./types.js";
 
 const UA_NOTE =
@@ -121,11 +122,8 @@ export const rumble: SourceModule = {
   accountNote: UA_NOTE,
   sessionNote: "There is no Rumble session to keep alive. Nothing from Rumble is stored on the server.",
   async search(query) {
-    const html = await cached(`rumble-search:${query.toLowerCase()}`, 120_000, () =>
-      rumbleGetText(`https://rumble.com/search/video?q=${encodeURIComponent(query)}`),
-    );
-    if (isChallenge(html)) throw new SourceError("Rumble didn't answer just now.", "unavailable");
-    return { items: parseRumbleListing(html) };
+    const items = await cached(`rumble-web:${query.toLowerCase()}`, 120_000, () => searchRumbleWeb(query));
+    return { items };
   },
   async trending() {
     return [];
@@ -134,19 +132,18 @@ export const rumble: SourceModule = {
     return [];
   },
   async video(id) {
-    const meta = await cached(`rumble-oembed:${id}`, 120_000, () => resolveRumbleEmbed(id));
-    if (!meta.embedId) throw new SourceError("Rumble didn't answer just now.", "unavailable");
+    const embedId = id.split("~")[0];
+    const slug = id.split("~")[1];
+    const title = slug ? decodeURIComponent(slug).replace(/[-_]+/g, " ").trim() : "Rumble video";
     return {
       source: "rumble",
       id,
-      title: meta.title || "Rumble video",
-      thumbnail: meta.thumbnail,
-      channel: { source: "rumble", id: "rumble", name: meta.author || "Rumble" },
+      title: title || "Rumble video",
+      channel: { source: "rumble", id: "rumble", name: "Rumble" },
       streams: [],
       related: [],
-      embed: { provider: "rumble", kind: "video", id: meta.embedId },
+      embed: { provider: "rumble", kind: "video", id: /^v[0-9a-z]+$/i.test(embedId) ? embedId : id },
       playbackBlocked: true,
-      warning: meta.title ? undefined : "Rumble didn't answer just now.",
     } satisfies VideoDetails;
   },
   async channel(id) {
@@ -154,9 +151,11 @@ export const rumble: SourceModule = {
     return { channel: { source: "rumble", id, name: page.items[0]?.channel.name || id } };
   },
   async channelVideos(id) {
-    const path = id.startsWith("c/") || id.startsWith("user/") ? `/${id}` : `/c/${id}`;
-    const html = await rumbleGetText(abs(path));
-    const items = parseRumbleListing(html).map((item) => ({ ...item, channel: { source: "rumble" as const, id, name: item.channel.name === "Rumble" ? id : item.channel.name } }));
+    const name = id.replace(/^(c|user)\//, "").replace(/[-_]+/g, " ");
+    const items = (await searchRumbleWeb(name)).map((item) => ({
+      ...item,
+      channel: { source: "rumble" as const, id, name: item.channel.name === "Rumble" ? name : item.channel.name },
+    }));
     return { items };
   },
 };

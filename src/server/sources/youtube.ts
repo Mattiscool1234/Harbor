@@ -6,6 +6,7 @@ import { SourceError, cached, fetchJSON } from "../http.js";
 import { signMedia } from "../media.js";
 import { googleAuthUrl } from "../oauth-web.js";
 import type { AccountContext, SourceModule } from "./types.js";
+import { browseShape, collectSubscriptionChannels } from "./youtube-follows.js";
 
 const instances = () =>
   (process.env.PIPED_INSTANCES || "https://api.piped.private.coffee")
@@ -380,17 +381,34 @@ export const youtube: SourceModule = {
     const google = await googleAccess(ctx);
     if (google) return googleFollows(google);
     const yt = await signedTube(ctx);
-    let failed = 0;
+    const saved = ctx.load<{ access_token?: string }>();
     let found: ChannelRef[] = [];
-    for (const browseId of ["FEchannels", "FEsubscriptions"] as const) {
-      try {
-        found = await collectChannels(yt, browseId);
-        if (found.length) return found;
-      } catch {
-        failed += 1;
+    try {
+      found = await collectSubscriptionChannels((body) => browseRaw(yt, body));
+      if (found.length) return found;
+    } catch (error) {
+      console.info(`youtube follows TV ${error instanceof Error ? error.message.slice(0, 180) : "failed"}`);
+    }
+    const credentials = ctx.load<Record<string, unknown>>();
+    if (credentials) {
+      for (const client of ["ANDROID", "iOS", "WEB"] as const) {
+        try {
+          const other = await tubeClient(credentials, client);
+          found = await collectSubscriptionChannels((body) => browseRaw(other, body));
+          if (found.length) return found;
+        } catch (error) {
+          console.info(`youtube follows ${client} ${error instanceof Error ? error.message.slice(0, 180) : "failed"}`);
+        }
       }
     }
-    if (failed === 2) throw new SourceError("YouTube didn't return your subscriptions. Try again.", "unavailable");
+    if (saved?.access_token) {
+      try {
+        found = await googleFollows(saved.access_token);
+        if (found.length) return found;
+      } catch (error) {
+        console.info(`youtube follows data-api ${error instanceof Error ? error.message.slice(0, 180) : "failed"}`);
+      }
+    }
     return found;
   },
   async accountPlaylists(ctx) {
@@ -653,29 +671,25 @@ export function youtubeFollowError(error: unknown) {
   return "Couldn't import YouTube subscriptions. Try again.";
 }
 
-async function collectChannels(yt: Innertube, browseId: "FEchannels" | "FEsubscriptions") {
-  const feed = browseId === "FEchannels" ? await yt.getChannelsFeed() : await yt.getSubscriptionsFeed();
-  const found: ChannelRef[] = [];
-  const seen = new Set<string>();
-  let page = feed;
-  for (let index = 0; index < 5 && found.length < 200; index++) {
-    const rows = ("channels" in page ? page.channels : []) || [];
-    for (const node of rows) {
-      const row = node as { id?: string; author?: { id?: string; name?: string; avatar_thumbnail_url?: string; best_thumbnail?: { url?: string } } };
-      const id = row.author?.id || row.id || "";
-      if (!/^UC[\w-]{20,}$/.test(id) || seen.has(id)) continue;
-      seen.add(id);
-      found.push({
-        source: "youtube",
-        id,
-        name: row.author?.name || id,
-        avatar: row.author?.avatar_thumbnail_url || row.author?.best_thumbnail?.url,
-      });
-    }
-    if (!page.has_continuation) break;
-    page = await page.getContinuation();
+async function browseRaw(yt: Innertube, body: { browseId?: string; continuation?: string }) {
+  const response = (await yt.actions.execute("/browse", body)) as { success?: boolean; status_code?: number; data?: unknown };
+  const data = response.data ?? {};
+  const label = body.browseId || "continuation";
+  console.info(`youtube browse ${label} ${browseShape(data)} status=${response.status_code ?? "?"}`);
+  if (response.status_code && response.status_code >= 400) {
+    throw new SourceError(`YouTube browse answered ${response.status_code}`, "unavailable");
   }
-  return found;
+  return data;
+}
+
+async function tubeClient(credentials: Record<string, unknown>, client: "ANDROID" | "iOS" | "WEB") {
+  const yt = await Innertube.create({
+    retrieve_player: false,
+    generate_session_locally: true,
+    client_type: client as never,
+  });
+  await yt.session.signIn(credentials as never);
+  return yt;
 }
 
 async function signedTube(ctx: { load<T>(): T | null; save(data: unknown, meta: { name?: string; expiresAt?: string; status?: "active" | "expired" }): void }) {
