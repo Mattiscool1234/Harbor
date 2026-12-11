@@ -659,3 +659,43 @@ button.ios-row .subline, a.ios-row .subline { margin-left: auto; font-weight: 50
   .watch-layout .related .cards { grid-template-columns: minmax(0, 1fr); }
   .watch-layout .watch-title-block { margin-top: 5px; }
 }
+
+/* Everyday shortcuts and clearer next actions. */
+.search-wrap .searchbox { padding-right: 45px; }
+.searchbox::-webkit-search-cancel-button { display: none; }
+.clear-search { position: absolute; right: 2px; top: 1px; width: 45px; min-height: 45px; border: 0; border-radius: 10px; background: transparent; color: var(--muted); font-size: 23px; }
+.clear-search:hover { background: var(--bg-3); color: var(--text); }
+.filter-rows { flex-direction: row; align-items: flex-start; }
+.source-chips { min-width: 0; flex: 0 1 auto; }
+.source-chips .chip { flex-shrink: 0; }
+.filter-rows .kind-pill { flex: none; margin-top: 2px; }
+.empty-state { border: 1px solid var(--line); padding: 22px 18px; }
+.empty-state .empty-title { color: var(--text); font-weight: 720; }
+.empty-detail { font-size: 14px; line-height: 1.5; }
+.empty-action { display: flex; justify-content: center; }
+.empty-action > a, .empty-action > button { min-width: 130px; }
+.watch-save svg { width: 17px; height: 17px; flex: none; }
+.watch-save[aria-pressed="true"] { color: var(--accent); border-color: #654132; background: #38261f; }
+.library-hub { display: grid; gap: 20px; max-width: 1050px; }
+.library-hub .feed-heading { margin: 4px 0 10px; }
+.library-links { list-style: none; padding: 0; margin: 0; background: var(--bg-2); border: 1px solid var(--line); border-radius: 16px; }
+.library-links li + li { border-top: 1px solid var(--line); }
+.library-tile { display: flex; align-items: center; gap: 11px; padding: 9px 13px; min-height: 64px; border-radius: 10px; }
+.library-tile:hover { background: var(--bg-3); }
+.library-glyph { width: 36px; height: 36px; flex: none; border-radius: 11px; display: grid; place-items: center; background: #38261f; color: var(--accent); }
+.library-glyph svg { width: 18px; height: 18px; }
+.library-label { flex: 1; min-width: 0; }
+.library-label strong, .library-label small { display: block; }
+.library-label strong { font-size: 15px; }
+.library-label small { margin-top: 3px; color: var(--muted); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
+.library-hub .install-banner { margin-top: 12px; }
+.download-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px; border-radius: 13px; background: var(--bg-2); border: 1px solid var(--line); }
+.download-summary small { display: block; margin-top: 3px; color: var(--muted); }
+@media (min-width: 1050px) {
+  .library-hub { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); align-items: start; }
+}
+@media (max-width: 360px) {
+  .filter-rows .kind-pill { padding-inline: 10px; }
+  .source-chips .chip { padding-inline: 10px; }
+  .watch-actions > :is(button,a) { padding-inline: 10px; }
+}

@@ -1,4 +1,4 @@
-const CACHE = "harbor-shell-10";
+const CACHE = "harbor-shell-11";
 const SHELL = ["/", "/manifest.webmanifest", "/icons/favicon.svg", "/icons/icon-192.png", "/icons/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {

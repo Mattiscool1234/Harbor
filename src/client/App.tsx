@@ -46,7 +46,7 @@ import { ImportPlaylists } from "./playlist-panel";
 import { FilterBar } from "./filters";
 import { loginPeerTube, SignInSheet, type OAuthFlags, type SignPhase } from "./sign-in";
 import { ImportSubscriptions } from "./import-panel";
-import { freshKeys, loadPlayerChoice, loadTabFilter, markSeen, passesFeedFilters, primeSeen, savePlayerChoice, saveTabFilter, updateAppBadge, type FilterTab, type TabFilter } from "./feed";
+import { defaultTabFilter, feedPlatforms, freshKeys, loadPlayerChoice, loadTabFilter, markSeen, passesFeedFilters, primeSeen, savePlayerChoice, saveTabFilter, updateAppBadge, type FilterTab, type TabFilter } from "./feed";
 import { loadLiveMarks, matchLiveMark, resumeOffsetSec, saveLiveMark } from "./live-resume";
 import { clearYouTubePending, refreshAccounts, rememberYouTubeCode, replaceAccounts, useAccountStore, youtubePending } from "./account-store";
 import { EmbedFrame, Player } from "./player";
@@ -564,7 +564,9 @@ function Icon({ name }: { name: string }) {
   if (name === "live") return <svg {...common}><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none" /><path d="M7 8a7 7 0 0 0 0 8M17 8a7 7 0 0 1 0 8" /></svg>;
   if (name === "search") return <svg {...common}><circle cx="11" cy="11" r="6" /><path d="m16 16 4 4" /></svg>;
   if (name === "download") return <svg {...common}><path d="M12 4v10M8 10l4 4 4-4M5 19h14" /></svg>;
-  if (name === "more") return <svg {...common} fill="currentColor" stroke="none"><circle cx="12" cy="5" r="1.6" /><circle cx="12" cy="12" r="1.6" /><circle cx="12" cy="19" r="1.6" /></svg>;
+  if (name === "bookmark") return <svg {...common}><path d="M6 4h12v16l-6-4-6 4z" /></svg>;
+  if (name === "history") return <svg {...common}><circle cx="12" cy="12" r="8" /><path d="M12 8v5l3 2" /></svg>;
+  if (name === "playlist") return <svg {...common}><path d="M4 6h16M4 11h12M4 16h7m4-2 5 3-5 3z" /></svg>;
   return <svg {...common}><rect x="4" y="4" width="16" height="16" rx="3" /><path d="m10 8 6 4-6 4z" /></svg>;
 }
 
@@ -684,56 +686,29 @@ function SkeletonCards() {
   );
 }
 
-function EmptyState({ title, action }: { title: string; action?: ReactNode }) {
+function EmptyState({ title, detail, action }: { title: string; detail?: string; action?: ReactNode }) {
   return (
     <div className="empty-state">
-      <p>{title}</p>
-      {action}
+      <p className="empty-title">{title}</p>
+      {detail && <p className="empty-detail">{detail}</p>}
+      {action && <div className="empty-action">{action}</div>}
     </div>
   );
 }
 
-function Cards({ items, fresh, empty }: { items: VideoItem[]; fresh?: Set<string>; empty?: string }) {
-  const { history, openPlaylistMenu } = useLibrary();
-  const hold = useRef(0);
-  const held = useRef(false);
-  useEffect(() => () => window.clearTimeout(hold.current), []);
-  if (!items.length) return <EmptyState title={empty || "Nothing here yet."} />;
+function Cards({ items, fresh, empty, emptyAction }: { items: VideoItem[]; fresh?: Set<string>; empty?: string; emptyAction?: ReactNode }) {
+  const lib = useLibrary();
+  if (!items.length) return <EmptyState title={empty || "Nothing here yet."} action={emptyAction} />;
   return (
     <div className="cards">
       {items.map((item) => {
-        const watched = isWatched(history, item.source, item.id);
-        const progress = progressOf(history, item.source, item.id);
+        const watched = isWatched(lib.history, item.source, item.id);
+        const progress = progressOf(lib.history, item.source, item.id);
+        const saved = lib.later.some((entry) => entry.source === item.source && entry.id === item.id);
         const href = item.id.startsWith("channel~") ? `/channel/${item.source}/${encodeURIComponent(item.id.slice(8))}` : `/watch/${item.source}/${encodeURIComponent(item.id)}`;
         const key = `${item.source}:${item.id}`;
         return (
-          <article
-            className="card"
-            key={key}
-            onContextMenu={(event) => {
-              if (item.id.startsWith("channel~")) return;
-              event.preventDefault();
-              openPlaylistMenu(videoToPlaylist(item));
-            }}
-            onPointerDown={(event) => {
-              held.current = false;
-              if (item.id.startsWith("channel~") || event.button !== 0 || (event.target as Element).closest("button")) return;
-              window.clearTimeout(hold.current);
-              hold.current = window.setTimeout(() => {
-                held.current = true;
-                openPlaylistMenu(videoToPlaylist(item));
-              }, 550);
-            }}
-            onPointerUp={() => window.clearTimeout(hold.current)}
-            onPointerCancel={() => window.clearTimeout(hold.current)}
-            onPointerLeave={() => window.clearTimeout(hold.current)}
-            onClickCapture={(event) => {
-              if (!held.current) return;
-              event.preventDefault();
-              event.stopPropagation();
-              held.current = false;
-            }}
-          >
+          <article className="card" key={key}>
             <Link to={href} state={{ video: item }} className="thumb" aria-label={item.title}>
               {item.thumbnail && <img src={item.thumbnail} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" />}
               {item.live && <span className="livepill">LIVE</span>}
@@ -751,7 +726,10 @@ function Cards({ items, fresh, empty }: { items: VideoItem[]; fresh?: Set<string
                 <Link className="by card-creator" to={`/channel/${item.source}/${encodeURIComponent(item.channel.id)}`}>{item.channel.name}</Link>
                 <div className="subline">{[item.live ? item.viewText : item.viewText || formatViews(item.viewCount), item.publishedText || formatWhen(item.publishedAt)].filter(Boolean).join(" · ")}</div>
               </div>
-              {!item.id.startsWith("channel~") && <button className="card-more" type="button" aria-label={`More options for ${item.title}`} onClick={() => openPlaylistMenu(videoToPlaylist(item))}><Icon name="more" /></button>}
+              {!item.id.startsWith("channel~") && <MoreMenu iconOnly label={`Options for ${item.title}`} items={[
+                { id: "later", label: saved ? "Remove from Watch later" : "Save to Watch later", onSelect: () => toggleWatchLater(lib, item) },
+                { id: "playlist", label: "Add to playlist", onSelect: () => lib.openPlaylistMenu(videoToPlaylist(item)) },
+              ]} />}
             </div>
           </article>
         );
@@ -768,17 +746,21 @@ function Home() {
   const [searchItems, setSearchItems] = useState<VideoItem[]>([]);
   const [searchWarnings, setSearchWarnings] = useState<string[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState(false);
+  const [searchAttempt, setSearchAttempt] = useState(0);
+  const searchField = useRef<HTMLInputElement>(null);
   const searchTicket = useRef(0);
   const [filter, setFilter] = useTabFilter("home");
   const [seenTick, setSeenTick] = useState(0);
   const enabled = enabledPlatforms(settings);
-  const platforms = enabled.join(",");
-  const feedPlatforms = filter.platforms.length ? filter.platforms : enabled;
+  const sources = feedPlatforms(filter.platforms, enabled);
+  const sourceKey = sources.join(",");
+  const filtered = filter.kind !== "all" || sources.length < enabled.length;
   const feed = useFollowedFeed({
     profileId: profile.id,
     scope: "home",
     subs,
-    platforms: feedPlatforms,
+    platforms: sources,
     trending: true,
     onResolved: (resolved) => {
       const next = subs.map((sub) => {
@@ -805,29 +787,32 @@ function Home() {
     };
   }, [feed.reload]);
   useEffect(() => {
-    if (!searching) {
-      setSearchItems([]);
-      setSearchWarnings([]);
-      setSearchLoading(false);
-      return;
-    }
     const ticket = ++searchTicket.current;
-    setSearchLoading(true);
+    setSearchItems([]);
+    setSearchWarnings([]);
+    setSearchError(false);
+    setSearchLoading(searching);
+    if (!searching) return;
     const query = q.trim();
-    const selected = filter.platforms.length ? filter.platforms : enabledPlatforms(settings);
+    const selected = sourceKey ? sourceKey.split(",") as PlatformId[] : [];
     const handle = window.setTimeout(() => {
       api.search(query, selected).then((data) => {
         if (ticket !== searchTicket.current) return;
         setSearchItems(data.items);
         setSearchWarnings(data.warnings || []);
-      }).catch(() => undefined).finally(() => {
+      }).catch(() => {
+        if (ticket === searchTicket.current) setSearchError(true);
+      }).finally(() => {
         if (ticket === searchTicket.current) setSearchLoading(false);
       });
     }, 300);
-    return () => window.clearTimeout(handle);
-  }, [q, searching, filter.platforms, platforms]);
+    return () => {
+      window.clearTimeout(handle);
+      if (ticket === searchTicket.current) searchTicket.current += 1;
+    };
+  }, [q, searching, sourceKey, searchAttempt]);
   const sourceItems = searching ? searchItems : items;
-  const visible = sourceItems.filter((item) => passesFeedFilters(item, filter, settings, settings.hideWatched && isWatched(history, item.source, item.id)));
+  const visible = sourceItems.filter((item) => passesFeedFilters(item, { ...filter, platforms: sources }, settings, settings.hideWatched && isWatched(history, item.source, item.id)));
   const fresh = useMemo(() => new Set(freshKeys(profile.id, sourceItems)), [profile.id, sourceItems, seenTick]);
   useEffect(() => {
     updateAppBadge(freshKeys(profile.id, items).length);
@@ -836,26 +821,22 @@ function Home() {
   return (
     <>
       <Header title="Home" subtitle="Your creators, across platforms" />
-      <PullRefresh onRefresh={searching ? () => {
-        const ticket = ++searchTicket.current;
-        return api.search(q.trim(), filter.platforms.length ? filter.platforms : enabledPlatforms(settings)).then((data) => {
-          if (ticket !== searchTicket.current) return;
-          setSearchItems(data.items);
-          setSearchWarnings(data.warnings || []);
-        });
-      } : feed.reload} />
-      <form className="search-wrap" onSubmit={(event) => event.preventDefault()}>
+      <PullRefresh onRefresh={searching ? async () => { setSearchAttempt((n) => n + 1); } : feed.reload} />
+      <form className="search-wrap" role="search" onSubmit={(event) => { event.preventDefault(); if (searching) searchField.current?.blur(); }}>
         <span className="glyph-search"><Glyph name="search" /></span>
         <input
+          ref={searchField}
           className="searchbox"
+          type="search"
+          enterKeyHint="search"
           value={q}
           placeholder="Search videos and creators"
           aria-label="Search videos and creators"
           onChange={(event) => setParams(event.target.value ? { q: event.target.value } : {}, { replace: true })}
         />
+        {q && <button className="clear-search" type="button" aria-label="Clear search" onClick={() => { setParams({}, { replace: true }); searchField.current?.focus(); }}>×</button>}
       </form>
-      {!searching && !dismissedInstall() && <InstallBanner />}
-      <FilterBar value={filter} onChange={setFilter} />
+      <FilterBar value={filter} sources={enabled} onChange={setFilter} />
       {!searching && resume.length > 0 && filter.kind === "all" && (
         <>
           <h2 className="section-label feed-heading">Continue watching</h2>
@@ -874,7 +855,11 @@ function Home() {
         <p className="warning">Some channels didn't load. <button className="text-btn" type="button" onClick={() => void feed.reload()}>Retry</button></p>
       )}
       <h2 className="section-label feed-heading">{searching ? "Search results" : "Your feed"}</h2>
-      {searching && searchLoading && !searchItems.length ? <SkeletonCards /> : !searching && loading && !items.length ? <SkeletonCards /> : <Cards items={visible} fresh={fresh} empty={searching ? "No matches." : "Nothing in the feed yet."} />}
+      {searching && searchError ? <EmptyState title="Search couldn’t load." action={<button className="ghost" type="button" onClick={() => setSearchAttempt((n) => n + 1)}>Try again</button>} />
+        : (searching && searchLoading) || (!searching && loading && !items.length) ? <SkeletonCards />
+        : !enabled.length ? <EmptyState title="Choose a source to start watching." action={<Link className="ghost" to="/library?tab=settings&section=feed">Open feed settings</Link>} />
+        : <Cards items={visible} fresh={fresh} empty={searching ? `No matches for “${q.trim()}”.` : "No videos match this feed yet."}
+            emptyAction={filtered ? <button className="ghost" type="button" onClick={() => setFilter(defaultTabFilter())}>Reset filters</button> : undefined} />}
     </>
   );
 }
@@ -927,7 +912,8 @@ function SubscriptionsPage() {
   const { settings, subs, history, profile, updateSubs } = useLibrary();
   const [filter, setFilter] = useTabFilter("subscriptions");
   const [seenTick, setSeenTick] = useState(0);
-  const platforms = filter.platforms.length ? filter.platforms : enabledPlatforms(settings);
+  const enabled = enabledPlatforms(settings);
+  const platforms = feedPlatforms(filter.platforms, enabled);
   const followed = subs.filter((item) => platforms.includes(item.source));
   const feed = useFollowedFeed({
     profileId: profile.id,
@@ -944,7 +930,7 @@ function SubscriptionsPage() {
     },
   });
   const items = feed.items;
-  const visible = items.filter((item) => passesFeedFilters(item, filter, settings, settings.hideWatched && isWatched(history, item.source, item.id)));
+  const visible = items.filter((item) => passesFeedFilters(item, { ...filter, platforms }, settings, settings.hideWatched && isWatched(history, item.source, item.id)));
   const fresh = useMemo(() => new Set(freshKeys(profile.id, items)), [profile.id, items, seenTick]);
   useEffect(() => {
     updateAppBadge(freshKeys(profile.id, items).length);
@@ -960,7 +946,7 @@ function SubscriptionsPage() {
     <>
       <Header title="Subscriptions" />
       <PullRefresh onRefresh={feed.reload} />
-      <FilterBar value={filter} onChange={setFilter} />
+      <FilterBar value={filter} sources={enabled} onChange={setFilter} />
       {feed.warnings.map((warning) => <p className="warning" key={warning}>{warning}</p>)}
       {feed.failed.length > 0 && (
         <p className="warning">Some channels didn't load. <button className="text-btn" type="button" onClick={() => void feed.reload()}>Retry</button></p>
@@ -970,6 +956,12 @@ function SubscriptionsPage() {
       ) : feed.loading && !items.length ? <SkeletonCards /> : <Cards items={visible} fresh={fresh} empty={feed.failed.length ? "Some channels didn't load." : "No videos from the channels you follow."} />}
     </>
   );
+}
+
+function toggleWatchLater(lib: LibraryBag, video: VideoItem) {
+  const saved = lib.later.some((entry) => entry.source === video.source && entry.id === video.id);
+  lib.updateLater(saved ? lib.later.filter((entry) => !(entry.source === video.source && entry.id === video.id)) : [entryFromVideo(video), ...lib.later]);
+  lib.showToast(saved ? "Removed from Watch later" : "Saved to Watch later");
 }
 
 function WatchPage() {
@@ -1175,13 +1167,12 @@ function WatchPage() {
             </div>
             <div className="watch-actions" aria-label="Video actions" role="group">
               {officialUrl && <a className="ghost watch-source" href={officialUrl} target="_blank" rel="noopener noreferrer">Open in {sourceName} <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><path d="M4 12 12 4M6 4h6v6" strokeLinecap="round" strokeLinejoin="round" /></svg></a>}
+              <button className="ghost watch-save" type="button" aria-pressed={saved} onClick={() => toggleWatchLater(lib, details)}>
+                <Icon name="bookmark" />{saved ? "Saved" : "Watch later"}
+              </button>
               <MoreMenu
                 label="Actions"
                 items={[
-                  { id: "later", label: saved ? "Remove from Watch later" : "Watch later", onSelect: () => {
-                    const entry = entryFromVideo(details);
-                    lib.updateLater(saved ? lib.later.filter((item) => !(item.source === details.source && item.id === details.id)) : [entry, ...lib.later]);
-                  } },
                   { id: "share", label: "Share", onSelect: () => { void shareCurrent(details, lib.showToast); } },
                   { id: "playlist", label: "Add to playlist", onSelect: () => lib.openPlaylistMenu(videoToPlaylist(details)) },
                   ...(target && directAvailable && details.source !== "rumble" ? [{ id: "player", label: mode === "embed" ? "Use Harbor player" : `Use ${sourceName} player`, onSelect: () => chooseMode(mode === "embed" ? "direct" : "embed") }] : []),
@@ -1619,31 +1610,47 @@ function LibraryPage() {
 }
 
 function LibraryHome() {
+  const lib = useLibrary();
+  const items = [
+    { to: "/library?tab=later", name: "Watch later", detail: lib.later.length ? `${lib.later.length} saved` : "Save videos to come back to", icon: "bookmark" },
+    { to: "/library?tab=history", name: "History", detail: lib.history.length ? `${lib.history.length} watched or started` : "Pick up where you left off", icon: "history" },
+    { to: "/library?tab=playlists", name: "Playlists", detail: lib.playlists.length ? `${lib.playlists.length} on this device` : "Organize videos into collections", icon: "playlist" },
+    { to: "/downloads", name: "Downloads", detail: "Watch without a connection", icon: "download" },
+    { to: "/library?tab=subscriptions", name: "Manage subscriptions", detail: lib.subs.length ? `${lib.subs.length} followed on this device` : "Import or manage creators", icon: "subs" },
+  ];
   return (
     <>
-      <Header title="Library" />
-      <ul className="ios-group">
-        {(["history", "later", "playlists", "subscriptions"] as const).map((id) => (
-          <li key={id}>
-            <Link className="ios-row" to={`/library?tab=${id}`}>
-              <Icon name={id === "history" ? "library" : id === "later" ? "download" : id === "playlists" ? "subs" : "subs"} />
-              <span>{LIBRARY_LABEL[id]}</span>
+      <Header title="Library" subtitle={`Saved on this device · ${lib.profile.name}`} />
+      <div className="library-hub">
+        <section aria-labelledby="library-videos">
+          <h2 id="library-videos" className="feed-heading">Your videos</h2>
+          <ul className="library-links">
+            {items.map(({ to, name, detail, icon }) => (
+              <li key={to}><Link className="library-tile" to={to}>
+                <span className="library-glyph"><Icon name={icon} /></span>
+                <span className="library-label"><strong>{name}</strong><small>{detail}</small></span>
+                <span className="chev" aria-hidden="true">›</span>
+              </Link></li>
+            ))}
+          </ul>
+        </section>
+        <section aria-labelledby="library-manage">
+          <h2 id="library-manage" className="feed-heading">Manage Harbor</h2>
+          <ul className="library-links">
+            <li><Link className="library-tile" to="/library?tab=settings&section=family">
+              <span className="library-glyph"><Icon name="subs" /></span>
+              <span className="library-label"><strong>Family &amp; devices</strong><small>Create an invite link or set a profile PIN</small></span>
               <span className="chev" aria-hidden="true">›</span>
-            </Link>
-          </li>
-        ))}
-      </ul>
-      <ul className="ios-group">
-        {SETTINGS_SECTIONS.map((id) => (
-          <li key={id}>
-            <Link className="ios-row" to={`/library?tab=settings&section=${id}`}>
-              <Glyph name={id === "notifications" ? "bell" : "settings"} />
-              <span>{SETTINGS_LABEL[id]}</span>
+            </Link></li>
+            <li><Link className="library-tile" to="/library?tab=settings">
+              <span className="library-glyph"><Glyph name="settings" /></span>
+              <span className="library-label"><strong>Settings</strong><small>Accounts, feed, notifications, and backups</small></span>
               <span className="chev" aria-hidden="true">›</span>
-            </Link>
-          </li>
-        ))}
-      </ul>
+            </Link></li>
+          </ul>
+          {!dismissedInstall() && <InstallBanner />}
+        </section>
+      </div>
     </>
   );
 }
@@ -1864,7 +1871,7 @@ function HistoryPanel() {
   const lib = useLibrary();
   return (
     <>
-      {lib.history.length === 0 && <EmptyState title="Nothing watched yet." />}
+      {lib.history.length === 0 && <EmptyState title="Nothing watched yet." detail="Videos you watch will show up here so you can find them again." action={<Link className="ghost" to="/">Browse videos</Link>} />}
       <div className="stack">
         {lib.history.map((item) => (
           <Link className="list-row" key={`${item.source}:${item.id}`} to={`/watch/${item.source}/${encodeURIComponent(item.id)}`}>
@@ -1877,7 +1884,7 @@ function HistoryPanel() {
           </Link>
         ))}
       </div>
-      {lib.history.length > 0 && <button className="ios-row" type="button" onClick={() => lib.updateHistory([])}>Clear history</button>}
+      {lib.history.length > 0 && <button className="ios-row" type="button" onClick={() => { if (window.confirm("Clear the watch history for this profile on this device?")) lib.updateHistory([]); }}>Clear history</button>}
     </>
   );
 }
@@ -1886,7 +1893,7 @@ function LaterPanel() {
   const lib = useLibrary();
   return (
     <>
-      {lib.later.length === 0 && <EmptyState title="Nothing saved for later." />}
+      {lib.later.length === 0 && <EmptyState title="Nothing saved for later." detail="Tap Watch later on a video to find it here." action={<Link className="ghost" to="/">Browse videos</Link>} />}
       {lib.later.map((item) => (
         <div className="list-row" key={`${item.source}:${item.id}`}>
           <Link to={`/watch/${item.source}/${encodeURIComponent(item.id)}`}>{item.thumbnail ? <img src={item.thumbnail} alt="" referrerPolicy="no-referrer" /> : <span />}</Link>
@@ -1905,7 +1912,7 @@ const SETTINGS_LABEL: Record<SettingsSection, string> = {
   feed: "Feed",
   notifications: "Notifications",
   backup: "Backup",
-  family: "Family",
+  family: "Family & devices",
 };
 
 function SettingsPage() {
@@ -2473,11 +2480,12 @@ function formatBytes(bytes: number) {
 function DownloadsPage() {
   const lib = useLibrary();
   const [items, setItems] = useState<DownloadItem[]>([]);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [used, setUsed] = useState(0);
   const [quota, setQuota] = useState<number | undefined>();
   const [kept, setKept] = useState(false);
   const refresh = useCallback(() => {
-    listDownloads(lib.profile.id).then(setItems).catch(() => undefined);
+    listDownloads(lib.profile.id).then((rows) => { setItems(rows); setStatus("ready"); }).catch(() => setStatus("error"));
     storageReport(lib.profile.id).then((report) => {
       setUsed(report.used);
       setQuota(report.quota);
@@ -2490,11 +2498,15 @@ function DownloadsPage() {
   }, [refresh]);
   return (
     <>
-      <Header title="Downloads" />
+      <Header title="Downloads" subtitle="Watch offline on this device" />
       <div className="stack">
-        <p className="subline">{formatBytes(used)} saved for {lib.profile.name}{quota ? ` · ${formatBytes(quota)} allowed` : ""}</p>
-        <button className="ios-row" type="button" onClick={async () => setKept(await askToKeep())}>{kept ? "Keeping downloads" : "Ask to keep downloads"}</button>
-        {items.length === 0 && <EmptyState title="Nothing saved yet. Open a video and choose Download." />}
+        {status === "loading" && <p className="subline" role="status">Loading downloads…</p>}
+        {status === "error" && <EmptyState title="Couldn’t read downloads." action={<button className="ghost" type="button" onClick={refresh}>Try again</button>} />}
+        {status === "ready" && items.length === 0 && <EmptyState title="No downloads yet." detail="Open a video and choose Download when the source offers it." action={<Link className="ghost" to="/">Browse videos</Link>} />}
+        {items.length > 0 && <div className="download-summary">
+          <div><strong>{formatBytes(used)} on this device</strong>{quota && <small>{formatBytes(quota)} browser storage limit</small>}</div>
+          <button className="ghost" type="button" disabled={kept} onClick={async () => { const granted = await askToKeep().catch(() => false); setKept(granted); if (!granted) lib.showToast("This browser can still clear downloaded files when it needs space."); }}>{kept ? "Storage protected" : "Keep downloads"}</button>
+        </div>}
         {items.map((item) => (
           <div className="panel stack" key={item.id}>
             <div className="spread">
@@ -2508,7 +2520,7 @@ function DownloadsPage() {
               {item.status === "downloading" && <button className="ghost" type="button" onClick={() => pauseDownload(item)}>Pause</button>}
               {item.status === "paused" && <button className="ghost" type="button" onClick={() => resumeDownload(item)}>Resume</button>}
               {item.status === "done" && <button className="ghost" type="button" onClick={() => saveToDevice(item).catch(() => lib.showToast("Couldn't hand the file to the phone."))}>Save to device</button>}
-              <button className="text-btn" type="button" onClick={() => cancelDownload(item)}>Delete</button>
+              <button className="text-btn" type="button" onClick={() => { if (window.confirm(`Remove “${item.title}” from downloads on this device?`)) cancelDownload(item); }}>Delete</button>
             </div>
           </div>
         ))}

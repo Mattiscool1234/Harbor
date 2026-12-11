@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
-export function MoreMenu({ label = "More", items }: { label?: string; items: { id: string; label: string; onSelect: () => void }[] }) {
+export function MoreMenu({ label = "More", iconOnly = false, items }: { label?: string; iconOnly?: boolean; items: { id: string; label: string; onSelect: () => void }[] }) {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const firstRef = useRef<HTMLButtonElement>(null);
@@ -23,8 +23,8 @@ export function MoreMenu({ label = "More", items }: { label?: string; items: { i
   }
   return (
     <>
-      <button ref={buttonRef} className="ghost" type="button" aria-haspopup="menu" aria-expanded={open} aria-controls={open ? titleId : undefined} onClick={() => setOpen(true)}>
-        ⋯ {label}
+      <button ref={buttonRef} className={iconOnly ? "card-more" : "ghost"} type="button" aria-label={iconOnly ? label : undefined} aria-haspopup="menu" aria-expanded={open} aria-controls={open ? titleId : undefined} onClick={() => setOpen(true)}>
+        {iconOnly ? <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.6" /><circle cx="12" cy="12" r="1.6" /><circle cx="12" cy="19" r="1.6" /></svg> : `⋯ ${label}`}
       </button>
       {open && (
         <div className="sheet-backdrop" onClick={() => close()}>
@@ -37,7 +37,7 @@ export function MoreMenu({ label = "More", items }: { label?: string; items: { i
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  close(false);
+                  close();
                   item.onSelect();
                 }}
               >

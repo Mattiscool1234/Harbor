@@ -43,11 +43,17 @@ export function saveTabFilter(profileId: string, tab: FilterTab, filter: TabFilt
   localStorage.setItem(filterKey(profileId), JSON.stringify(all));
 }
 
-export function togglePlatform(current: PlatformId[], platform: PlatformId): PlatformId[] {
-  const base = current.length ? [...current] : [...PLATFORMS];
+/** Empty selection means all enabled sources, not no sources. */
+export function feedPlatforms(selected: PlatformId[], enabled: PlatformId[]): PlatformId[] {
+  const allowed = selected.filter((platform) => enabled.includes(platform));
+  return allowed.length ? allowed : enabled;
+}
+
+export function togglePlatform(current: PlatformId[], platform: PlatformId, enabled: PlatformId[] = [...PLATFORMS]): PlatformId[] {
+  const base = current.filter((item) => enabled.includes(item));
+  if (!enabled.includes(platform)) return base;
   const next = base.includes(platform) ? base.filter((item) => item !== platform) : [...base, platform];
-  if (next.length === 0 || next.length === PLATFORMS.length) return [];
-  return next;
+  return next.length === enabled.length ? [] : next;
 }
 
 export function itemKind(item: VideoItem): Exclude<ContentKind, "all"> | "channel" {
