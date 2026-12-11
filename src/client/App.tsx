@@ -1166,7 +1166,6 @@ function WatchPage() {
               {hasKnownCreator(details) && <div className="watch-follow"><FollowControls channel={details.channel} /></div>}
             </div>
             <div className="watch-actions" aria-label="Video actions" role="group">
-              {officialUrl && <a className="ghost watch-source" href={officialUrl} target="_blank" rel="noopener noreferrer">Open in {sourceName} <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><path d="M4 12 12 4M6 4h6v6" strokeLinecap="round" strokeLinejoin="round" /></svg></a>}
               <button className="ghost watch-save" type="button" aria-pressed={saved} onClick={() => toggleWatchLater(lib, details)}>
                 <Icon name="bookmark" />{saved ? "Saved" : "Watch later"}
               </button>
@@ -1175,12 +1174,15 @@ function WatchPage() {
                 items={[
                   { id: "share", label: "Share", onSelect: () => { void shareCurrent(details, lib.showToast); } },
                   { id: "playlist", label: "Add to playlist", onSelect: () => lib.openPlaylistMenu(videoToPlaylist(details)) },
+                  ...(officialUrl ? [{ id: "source", label: `Open in ${sourceName}`, href: officialUrl }] : []),
                   ...(target && directAvailable && details.source !== "rumble" ? [{ id: "player", label: mode === "embed" ? "Use Harbor player" : `Use ${sourceName} player`, onSelect: () => chooseMode(mode === "embed" ? "direct" : "embed") }] : []),
                 ]}
               />
             </div>
             {mode === "embed"
-              ? <p className="watch-player-note">Using the official {sourceName} player.{!directAvailable && " Downloads and sponsor skipping aren’t available here."}</p>
+              ? <p className="watch-player-note">{source === "youtube"
+                ? "Tap Play to watch here. If it won’t play, use Actions to open it in YouTube."
+                : `Watch here using the official ${sourceName} player.`}</p>
               : details.warning && <p className="watch-player-note" role="status">{details.warning}</p>}
             {directAvailable && downloadChoices(details).length > 0 && <DownloadBar details={details} profileId={lib.profile.id} onMessage={lib.showToast} />}
             <div className="watch-sections" role="group" aria-label="About this video">

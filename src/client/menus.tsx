@@ -1,18 +1,34 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
-export function MoreMenu({ label = "More", iconOnly = false, items }: { label?: string; iconOnly?: boolean; items: { id: string; label: string; onSelect: () => void }[] }) {
+type MenuItem = { id: string; label: string } & ({ href: string; onSelect?: never } | { href?: never; onSelect: () => void });
+
+export function MoreMenu({ label = "More", iconOnly = false, items }: { label?: string; iconOnly?: boolean; items: MenuItem[] }) {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const firstRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
   useEffect(() => {
     if (!open) return;
-    firstRef.current?.focus();
+    const choices = () => Array.from(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') || []);
+    choices()[0]?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setOpen(false);
         buttonRef.current?.focus();
+        return;
       }
+      if (!menuRef.current?.contains(document.activeElement)) return;
+      const links = choices();
+      if (!links.length) return;
+      const current = links.findIndex((element) => element === document.activeElement);
+      let next: number;
+      if (event.key === "ArrowDown") next = (current + 1) % links.length;
+      else if (event.key === "ArrowUp") next = (current < 0 ? links.length - 1 : (current - 1 + links.length) % links.length);
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = links.length - 1;
+      else return;
+      event.preventDefault();
+      links[next]?.focus();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -28,17 +44,18 @@ export function MoreMenu({ label = "More", iconOnly = false, items }: { label?: 
       </button>
       {open && (
         <div className="sheet-backdrop" onClick={() => close()}>
-          <div className="sheet stack" role="menu" id={titleId} aria-label={label} onClick={(event) => event.stopPropagation()}>
-            {items.map((item, index) => (
+          <div ref={menuRef} className="sheet stack" role="menu" id={titleId} aria-label={label} onClick={(event) => event.stopPropagation()}>
+            {items.map((item) => item.href ? (
+              <a key={item.id} className="ghost menu-item" role="menuitem" href={item.href} target="_blank" rel="noopener noreferrer" onClick={() => close()}>{item.label}</a>
+            ) : (
               <button
                 key={item.id}
-                ref={index === 0 ? firstRef : undefined}
                 className="ghost menu-item"
                 type="button"
                 role="menuitem"
                 onClick={() => {
                   close();
-                  item.onSelect();
+                  item.onSelect?.();
                 }}
               >
                 {item.label}

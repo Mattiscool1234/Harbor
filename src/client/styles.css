@@ -632,7 +632,6 @@ button.ios-row .subline, a.ios-row .subline { margin-left: auto; font-weight: 50
 .watch-follow { flex-shrink: 0; }
 .watch-follow button, .watch-actions button, .watch-actions a { font-size: 13px; padding-inline: 12px; }
 .watch-actions { flex-wrap: wrap; margin: 10px 0 0; }
-.watch-source { color: var(--accent); border-color: #654132; }
 .watch-player-note { color: var(--muted); font-size: 12px; line-height: 1.45; margin: 8px 0 0; }
 .watch-sections { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 15px; border-top: 1px solid var(--line); padding-top: 10px; }
 .watch-sections button { min-height: 44px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-2); font-weight: 650; font-size: 13px; }
