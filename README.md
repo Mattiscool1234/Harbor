@@ -4,8 +4,8 @@ Harbor is a private video app for one family. It puts YouTube, Rumble, Twitch, K
 
 ## Use it
 
-1. Open the Harbor link in Safari on an iPhone or iPad, or in Chrome, Edge, Safari, or Firefox on a computer.
-2. The first time, type the family passcode. That device remembers it.
+1. Open your one-time Harbor invite link in Safari on an iPhone or iPad, or in Chrome, Edge, Safari, or Firefox on a computer.
+2. Choose **Join this device**. That browser will stay authorized.
 3. Type your name. Each person gets their own follows, history, and settings.
 4. Tap your picture, any time, to switch person or to switch which signed-in YouTube, Twitch, or Kick account is in use. Switching does not sign the others out.
 
@@ -13,16 +13,21 @@ On a phone, the tabs sit at the bottom. On an iPad in landscape, or on a compute
 
 To put it on a home screen: open this site in Safari, tap Share, then Add to Home Screen. The same steps work on iPad. Chrome and Edge on a computer show an install icon in the address bar.
 
-## Change the family passcode
+## Invite a device
 
-The passcode is a setting on the computer that runs Harbor, named `FAMILY_PASSCODE`. It is not stored in the app.
+On an already authorized device, go to **Library → Family → Invite a device** and choose **Create invite link**. Send it only to the intended recipient. It works once, expires after 20 minutes, and stops working sooner if the server restarts. The new device must open the full link, including the part after `#`, and tap **Join this device**.
 
-1. Edit `FAMILY_PASSCODE` to the new phrase.
-2. Restart Harbor.
-3. Every phone, tablet, and computer asks for the new phrase once.
-4. Follows, history, and signed-in accounts stay as they were.
+For an existing deployment, keep `SESSION_PEPPER` unchanged and keep the previous `FAMILY_PASSCODE` in the server environment temporarily to recognize existing browser cookies. The app no longer accepts that passcode for signing in. Authorized browsers migrate their old cookie when they reopen Harbor or create an invite. Other older browsers can join from a new invite if you later remove the migration setting.
 
-To also forget every saved YouTube, Twitch, and Kick login, change `SESSION_PEPPER` as well and restart. You do not need to do that for a normal passcode change.
+If no devices are authorized, the service operator can bootstrap one. Set `HARBOR_INVITE_ADMIN_TOKEN` to a unique, high-entropy value in the server environment (for example, from `openssl rand -hex 32`). Set the same token privately in your local shell, then request a single-use token from the correct service:
+
+```bash
+curl --fail-with-body -sS -X POST \
+  -H "Authorization: Bearer ${HARBOR_INVITE_ADMIN_TOKEN}" \
+  https://YOUR-HARBOR-HOST/api/family/invites
+```
+
+Append the returned `token` to `https://YOUR-HARBOR-HOST/#invite=`, open the link, and choose **Join this device**. Never share the operator key. Use a single server instance: pending invites deliberately live only in that instance's memory, while authorized cookies survive restarts. Changing `SESSION_PEPPER` invalidates all device cookies and makes old saved platform sessions unreadable.
 
 ## Run it at home
 
@@ -30,22 +35,22 @@ You need Node 22.
 
 ```bash
 cp .env.example .env
-# Edit FAMILY_PASSCODE in .env
+# Set SESSION_PEPPER and HARBOR_INVITE_ADMIN_TOKEN in .env
 npm install
 python3 scripts/make-icons.py
 npm run build
-npm start
+node --env-file=.env --import tsx src/server/index.ts
 ```
 
-Open `http://localhost:8787`.
+Use the bootstrap steps above with `http://localhost:8787` as your local origin.
 
 ## Put it on the internet
 
 Render, Fly, or a small always-on computer all work. One process serves the site and the small API.
 
-On Render's free plan the disk is wiped whenever the service sleeps or redeploys, so Harbor does not store logins on the server. `render.yaml` is a free Node web service with a `/healthz` check. Set `FAMILY_PASSCODE` (the family phrase) and `SESSION_PEPPER` (a long random string; Render can generate it). Optional sign-in keys: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET`, and the matching redirect URI for each. Leave them empty and those buttons stay hidden.
+On Render's free plan the disk is wiped whenever the service sleeps or redeploys, so Harbor does not store logins on the server. `render.yaml` is a free Node web service with a `/healthz` check. Set or generate `SESSION_PEPPER` and `HARBOR_INVITE_ADMIN_TOKEN` in Render. Preserve the existing pepper on upgrades. Optional sign-in keys: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET`, and the matching redirect URI for each. Leave them empty and those buttons stay hidden.
 
-Signed-in YouTube, Twitch, and Kick sessions are encrypted with that pepper plus this device and this person, then kept in the browser. The server can forget them. They are not in the export file or the sync code. The passcode unlock is a signed cookie, so it still works after a restart.
+Signed-in YouTube, Twitch, and Kick sessions are encrypted with that pepper plus this device and this person, then kept in the browser. The server can forget them. They are not in the export file or the sync code. Device authorization uses signed cookies, so it still works after a restart if the pepper is unchanged.
 
 The first open after a sleep shows "Waking up" and keeps retrying. You can open Downloads on the device without waiting. With no internet, Harbor opens straight to Downloads. A service worker keeps the app shell, and saved videos play offline, including resume and watched marks. Those marks sync when you are back online.
 

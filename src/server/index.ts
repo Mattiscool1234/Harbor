@@ -3,6 +3,7 @@ import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { getCookie, setCookie } from "hono/cookie";
 import type { PlatformId, VideoItem } from "../shared/types.js";
 import { PLATFORMS } from "../shared/types.js";
@@ -17,24 +18,23 @@ import { loadSubscriptionChannels, withTimeout } from "./subs-feed.js";
 import { byDate, dedupe, sourceFor, sources } from "./sources/index.js";
 import { finishKickLogin, kickPending } from "./sources/kick.js";
 import { youtubeComments } from "./sources/youtube.js";
+import { youtubePublicMetadata } from "./sources/youtube-metadata.js";
 import type { AccountContext } from "./sources/types.js";
 import type { VaultBox, VaultDelta } from "../shared/vault.js";
 import { completeGoogle, completeTwitch, issueTicket, libraryReturn, oauthFlags, takeTicket } from "./oauth-web.js";
-import { assertEnv, gateMatches, openBox, passcodeOk, saveSync, sealBox, signGate, takeSync } from "./store.js";
+import { assertEnv, gateMatches, openBox, saveSync, sealBox, signGate, takeSync } from "./store.js";
+
+import { createDeviceInvites, operatorCanInvite } from "./device-invites.js";
 
 assertEnv();
 
 const app = new Hono();
 const DEVICE = "harbor_device";
 const GATE = "harbor_gate";
-const unlockTries = new Map<string, { n: number; at: number }>();
-
-function clientKey(c: { req: { header: (name: string) => string | undefined } }) {
-  return (c.req.header("x-forwarded-for") || "local").split(",")[0].trim();
-}
+const invites = createDeviceInvites();
 
 function cookieBase(c: { req: { url: string } }) {
-  const https = new URL(c.req.url).protocol === "https:" || c.req.url.startsWith("https:");
+  const https = process.env.RENDER === "true" || new URL(c.req.url).protocol === "https:";
   return { httpOnly: true, sameSite: "Lax" as const, secure: https, path: "/", maxAge: 60 * 60 * 24 * 400 };
 }
 
@@ -149,32 +149,53 @@ function safeMessage(error: unknown) {
 app.get("/healthz", (c) => c.json({ ok: true }));
 app.get("/api/health", (c) => c.json({ ok: true }));
 
-app.get("/api/family/status", (c) => c.json({ unlocked: unlocked(c) }));
-
-app.post("/api/family/unlock", async (c) => {
-  const ip = clientKey(c);
-  const bucket = unlockTries.get(ip) || { n: 0, at: Date.now() };
-  if (Date.now() - bucket.at > 10 * 60 * 1000) {
-    bucket.n = 0;
-    bucket.at = Date.now();
+app.get("/api/family/status", (c) => {
+  c.header("Cache-Control", "no-store");
+  const secret = deviceSecret(c);
+  const access = Boolean(secret && unlocked(c));
+  if (access && secret) {
+    const current = signGate(secret);
+    if (getCookie(c, GATE) !== current) setCookie(c, GATE, current, cookieBase(c));
   }
-  bucket.n += 1;
-  unlockTries.set(ip, bucket);
-  if (bucket.n > 12) return c.json({ error: "Too many tries. Wait a few minutes." }, 429);
-  const body = await c.req.json().catch(() => ({} as { passcode?: string }));
-  if (!body.passcode || !passcodeOk(body.passcode)) return c.json({ error: "That passcode isn't right." }, 401);
-  let secret = deviceSecret(c);
-  if (!secret) secret = randomBytes(32).toString("base64url");
+  return c.json({ unlocked: access });
+});
+
+function allowedInviteRequest(fetchSite: string | undefined) {
+  // Fetch metadata is browser-controlled. Missing values support the operator CLI.
+  return !fetchSite || fetchSite === "same-origin" || fetchSite === "none";
+}
+
+app.post("/api/family/invites", (c) => {
+  c.header("Cache-Control", "no-store");
+  if (!allowedInviteRequest(c.req.header("sec-fetch-site"))) return c.json({ error: "Open Harbor directly." }, 403);
+  if (!unlocked(c) && !operatorCanInvite(c.req.header("authorization"))) {
+    return c.json({ error: "An authorized device is required to create a link." }, 401);
+  }
+  const invite = invites.issue();
+  if (!invite) return c.json({ error: "Too many active links. Wait for one to expire." }, 429);
+  // Re-sign legacy trusted devices with the new cookie without changing the device
+  // secret used to decrypt saved account sessions.
+  const secret = deviceSecret(c);
+  if (secret && unlocked(c)) setCookie(c, GATE, signGate(secret), cookieBase(c));
+  return c.json(invite, 201);
+});
+
+app.post("/api/family/join", bodyLimit({ maxSize: 512 }), async (c) => {
+  c.header("Cache-Control", "no-store");
+  if (!allowedInviteRequest(c.req.header("sec-fetch-site")) || !/^application\/json(?:\s*;|$)/i.test(c.req.header("content-type") || "")) {
+    return c.json({ error: "Open the invite in Harbor." }, 403);
+  }
+  const body: unknown = await c.req.json().catch(() => null);
+  const token = body && typeof body === "object" && "token" in body ? body.token : null;
+  if (!invites.claim(token)) return c.json({ error: "This link is invalid, expired, or already used. Ask for a new one." }, 400);
+  const secret = (unlocked(c) ? deviceSecret(c) : undefined) || randomBytes(32).toString("base64url");
   setCookie(c, DEVICE, secret, cookieBase(c));
   setCookie(c, GATE, signGate(secret), cookieBase(c));
   return c.json({ unlocked: true });
 });
 
 app.use("/api/*", async (c, next) => {
-  if (c.req.path === "/api/health" || c.req.path === "/api/family/status" || c.req.path === "/api/family/unlock") {
-    return next();
-  }
-  if (!unlocked(c)) return c.json({ locked: true, error: "passcode" }, 401);
+  if (!unlocked(c)) return c.json({ locked: true, error: "Device invite required" }, 401);
   return next();
 });
 
@@ -315,20 +336,19 @@ app.get("/api/video", async (c) => {
     const missing = error instanceof SourceError && error.code === "notfound";
     const embed = missing ? null : routeEmbed(source.id, id);
     if (embed) {
-      const blocked = error instanceof SourceError && error.code === "blocked";
+      const metadata = source.id === "youtube" ? await youtubePublicMetadata(id) : null;
       return c.json({
         source: source.id,
         id,
-        title: `${source.label} video`,
+        title: metadata?.title || `${source.label} video`,
+        thumbnail: metadata?.thumbnail,
         live: embed.kind === "live",
-        channel: { source: source.id, id: embed.kind === "live" ? embed.id : source.id, name: source.label },
+        channel: metadata?.channel || { source: source.id, id: embed.kind === "live" ? embed.id : source.id, name: source.label },
         streams: [],
         related: [],
         embed,
         playbackBlocked: true,
-        warning: blocked
-          ? `${source.label} is blocking this server. Harbor opened the site's player on your device instead.`
-          : `${source.label} didn't give this server a direct stream. Harbor opened the site's player on your device instead.`,
+        warning: `Playing with the official ${source.label} player.`,
       });
     }
     return c.json({ error: error instanceof Error ? error.message : "Couldn't open that video" }, missing ? 404 : 502);

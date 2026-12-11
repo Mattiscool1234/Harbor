@@ -3,6 +3,7 @@ import type { VaultDelta } from "../shared/vault";
 import { applyVaultDelta, loadVault } from "./vault";
 
 export class ApiError extends Error {
+  status?: number;
   locked = false;
   reauth = false;
   platform?: string;
@@ -40,7 +41,7 @@ async function request<T>(path: string, body?: unknown, opts?: { vault?: boolean
   const data = await response.json().catch(() => ({}));
   if (profileHeader && data?.vault) await applyVaultDelta(profileHeader, data.vault as VaultDelta);
   if (response.status === 401 && (data.locked || data.error === "passcode")) {
-    const error = new ApiError("Passcode needed");
+    const error = new ApiError("Device invite required");
     error.locked = true;
     if (navigator.onLine) window.dispatchEvent(new Event("harbor-locked"));
     throw error;
@@ -52,14 +53,19 @@ async function request<T>(path: string, body?: unknown, opts?: { vault?: boolean
     window.dispatchEvent(new CustomEvent("harbor-reauth", { detail: data.platform }));
     throw error;
   }
-  if (!response.ok) throw new ApiError(data.error || data.message || "Request failed");
+  if (!response.ok) {
+    const error = new ApiError(data.error || data.message || "Request failed");
+    error.status = response.status;
+    throw error;
+  }
   return data as T;
 }
 
 export const api = {
   health: () => fetch("/healthz", { cache: "no-store" }),
   status: () => request<{ unlocked: boolean }>("/api/family/status"),
-  unlock: (passcode: string) => request<{ unlocked: boolean }>("/api/family/unlock", { passcode }),
+  join: (token: string) => request<{ unlocked: boolean }>("/api/family/join", { token }),
+  createInvite: () => request<{ token: string; expiresAt: number }>("/api/family/invites", {}),
   home: (platforms: string[], subscriptions: { source: string; id: string; name?: string }[], onlySubscriptions = false) =>
     request<FeedResponse>("/api/home", { platforms, subscriptions, onlySubscriptions }, { vault: true, timeoutMs: 20000 }),
   trending: (platforms: string[]) =>

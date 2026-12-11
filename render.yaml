@@ -7,8 +7,8 @@ services:
     startCommand: npm start
     healthCheckPath: /healthz
     envVars:
-      - key: FAMILY_PASSCODE
-        sync: false
+      - key: HARBOR_INVITE_ADMIN_TOKEN
+        generateValue: true
       - key: SESSION_PEPPER
         generateValue: true
       - key: NODE_VERSION

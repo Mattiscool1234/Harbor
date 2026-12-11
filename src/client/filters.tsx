@@ -1,5 +1,6 @@
 import type { PlatformId } from "../shared/types";
 import { PLATFORM_LABEL, PLATFORMS } from "../shared/types";
+import { PlatformIcon } from "./icons";
 import { togglePlatform, type ContentKind, type TabFilter } from "./feed";
 
 const KINDS: { id: ContentKind; label: string }[] = [
@@ -26,7 +27,7 @@ export function FilterBar({ value, onChange }: { value: TabFilter; onChange: (ne
           ))}
         </select>
       </label>
-      <div className="chips" aria-label="Platforms">
+      <div className="chips" role="group" aria-label="Platforms">
         {PLATFORMS.map((platform) => (
           <button
             key={platform}
@@ -35,7 +36,7 @@ export function FilterBar({ value, onChange }: { value: TabFilter; onChange: (ne
             aria-pressed={selected.includes(platform)}
             onClick={() => onChange({ ...value, platforms: togglePlatform(value.platforms, platform as PlatformId) })}
           >
-            {PLATFORM_LABEL[platform]}
+            <PlatformIcon id={platform} />{PLATFORM_LABEL[platform]}
           </button>
         ))}
       </div>

@@ -1,17 +1,17 @@
 :root {
   color-scheme: dark;
-  --bg: #000;
-  --bg-2: #1c1c1e;
-  --bg-3: #2c2c2e;
-  --text: #f5f5f7;
-  --muted: #8e8e93;
+  --bg: #111216;
+  --bg-2: #191b21;
+  --bg-3: #242731;
+  --text: #f7f7fa;
+  --muted: #adb0bc;
   --line: rgba(255, 255, 255, 0.12);
-  --accent: #ff9f0a;
-  --accent-ink: #1a1203;
+  --accent: #ff9c69;
+  --accent-ink: #21120c;
   --danger: #ff453a;
   --shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
-  --sidebar: 232px;
-  --tab: calc(58px + env(safe-area-inset-bottom));
+  --sidebar: 220px;
+  --tab: calc(68px + env(safe-area-inset-bottom));
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
@@ -515,4 +515,147 @@ button.ios-row .subline, a.ios-row .subline { margin-left: auto; font-weight: 50
 
 @media (display-mode: standalone) {
   .install-banner { display: none; }
+}
+
+/* Harbor's app shell: compact, thumb-friendly navigation and a thumbnail-first feed. */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.main { padding-inline: max(16px, env(safe-area-inset-left)) max(16px, env(safe-area-inset-right)); }
+.topbar { min-height: 48px; gap: 11px; margin-bottom: 17px; }
+.topbar-heading { flex: 1; min-width: 0; }
+.topbar h1 { font-size: clamp(23px, 5.8vw, 31px); line-height: 1.14; letter-spacing: -.035em; font-weight: 775; }
+.topbar-heading p { color: var(--muted); font-size: 12px; line-height: 1.35; margin: 3px 0 0; }
+.mobile-brand { flex: none; }
+.mobile-brand a { display: grid; place-items: center; min-width: 44px; min-height: 44px; }
+.harbor-mark { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 13px; background: var(--accent); color: var(--accent-ink); }
+.harbor-mark svg { width: 28px; height: 28px; }
+.avatar-inline { display: grid; place-items: center; width: 44px; height: 44px; border: 1px solid var(--line); border-radius: 50%; }
+.search-wrap { margin-bottom: 15px; }
+.search-wrap .glyph-search { left: 14px; }
+.search-wrap .searchbox { min-height: 47px; padding-left: 40px; font-size: 16px; }
+.searchbox::placeholder, .field::placeholder { color: var(--muted); opacity: 1; }
+.tabbar { min-height: var(--tab); background: #15161bf7; align-items: center; padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right)); }
+.tabbar a { min-height: 51px; font-size: 10px; font-weight: 650; gap: 4px; border-radius: 12px; }
+.tabbar .tab-glyph { min-width: 46px; height: 29px; display: grid; place-items: center; border-radius: 999px; }
+.tabbar a.active { color: var(--accent); }
+.tabbar a.active .tab-glyph { background: #38261f; }
+.tabbar svg { width: 20px; height: 20px; }
+.filter-rows { gap: 9px; margin-bottom: 10px; }
+.chips { padding: 2px 3px 7px; margin-inline: -3px; }
+.chip, .kind-pill { min-height: 44px; border: 1px solid var(--line); font-size: 13px; font-weight: 650; }
+.chip.on { background: #38261f; color: #ffbb96; border-color: #654132; }
+.chip .brand { margin: 0; }
+.feed-heading { margin: 18px 0 12px; color: var(--text); font-size: 16px; font-weight: 750; letter-spacing: -.01em; text-transform: none; }
+.cards { gap: 20px 15px; }
+.cards .card, .continue .card {
+  border: 1px solid var(--line); border-radius: 16px; background: var(--bg-2);
+}
+.cards .thumb, .continue .thumb { border-radius: 15px 15px 0 0; background: var(--bg-3); }
+.cards .meta, .continue .meta { padding: 12px; }
+.card-meta { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 4px; }
+.card-details { grid-column: 1; min-width: 0; overflow-wrap: anywhere; }
+.card-creator { display: inline-block; max-width: 100%; margin-top: 5px; }
+.card-more {
+  width: 44px; height: 44px; padding: 0; margin: -5px -5px 0 0; border-radius: 11px;
+  border: 0; background: transparent; color: var(--muted);
+}
+.card-more svg { width: 20px; height: 20px; }
+.card-more:hover { color: var(--accent); background: var(--bg-3); }
+.card:focus-within { border-color: #8d5844; }
+.continue { scroll-snap-type: inline proximity; }
+.continue .card { scroll-snap-align: start; }
+.gate { min-height: 100%; background: radial-gradient(ellipse at top, #2a201f 0, var(--bg) 52%); }
+.gate-card { padding: clamp(20px, 5vw, 36px); border: 1px solid var(--line); border-radius: 25px; background: var(--bg-2); box-shadow: var(--shadow); }
+.gate-card h1 { font-size: clamp(25px, 7vw, 34px); }
+.gate-card p { margin: 0; }
+.gate-eyebrow { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 750; }
+.gate-copy { color: var(--muted); line-height: 1.55; }
+.gate-status, .invite-copy { color: var(--muted); font-size: 13px; }
+.invite-panel .field { font-size: 16px; }
+@media (min-width: 760px) {
+  .mobile-brand, .avatar-inline.mobile-only { display: none; }
+  .main { width: 100%; max-width: 1580px; margin-inline: auto; padding-inline: clamp(22px, 3vw, 48px); }
+  .sidebar { padding-inline: 15px; height: 100dvh; overflow-y: auto; background: #14151a; }
+  .sidebar .harbor-brand { padding: 5px 7px; font-size: 22px; font-weight: 770; letter-spacing: -.03em; }
+  .sidebar .harbor-brand small, .rail-profile small { display: block; color: var(--muted); font-size: 11px; font-weight: 550; letter-spacing: normal; }
+  .rail-label { color: var(--muted); font-weight: 700; font-size: 10px; letter-spacing: .1em; text-transform: uppercase; margin: 18px 12px 4px; }
+  .rail-group { display: grid; gap: 4px; }
+  .rail-group a { min-height: 43px; font-weight: 650; font-size: 14px; }
+  .rail-group a svg { width: 19px; height: 19px; flex: none; }
+  .rail-group a.active { background: #38261f; color: #ffbb96; }
+  .sidebar .rail-profile { border-top: 1px solid var(--line); border-radius: 0; width: 100%; padding: 12px 7px 6px; justify-content: flex-start; overflow-wrap: anywhere; }
+  .search-wrap { max-width: 620px; }
+}
+@media (min-width: 760px) and (max-width: 1020px) {
+  .watch-layout { grid-template-columns: minmax(0, 1fr); }
+  .watch-layout .related { grid-column: 1; grid-row: auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skeleton::after, .ptr .is-refresh .spin-icon { animation: none; }
+}
+
+.install-banner { display: flex; align-items: center; gap: 8px; max-width: 620px; margin: 0 0 13px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 13px; background: var(--bg-2); }
+.install-guide { min-width: 0; min-height: 46px; flex: 1; display: flex; align-items: center; gap: 9px; padding-inline: 3px; }
+.install-guide strong, .install-guide small { display: block; }
+.install-guide strong { color: var(--text); font-size: 13px; }
+.install-guide small { color: var(--muted); font-size: 11px; margin-top: 2px; }
+.install-guide .harbor-mark { width: 29px; height: 29px; border-radius: 8px; background: #38261f; color: var(--accent); }
+.install-guide svg { width: 21px; height: 21px; }
+.install-banner .text-btn { min-width: 44px; font-size: 22px; color: var(--muted); }
+@media (min-width: 1021px) {
+  .filter-rows { flex-direction: row; align-items: flex-start; }
+}
+@media (display-mode: standalone) {
+  .install-banner { display: none; }
+}
+
+/* Watch screen. Keep playback and the title together across viewport sizes. */
+.watch-screen .topbar { margin-bottom: 8px; min-height: 44px; }
+.watch-screen .topbar-actions { display: none; }
+.watch-screen .back-btn { background: transparent; border: 1px solid var(--line); color: var(--text); }
+.watch-player { min-width: 0; }
+.watch-layout .watch-player { grid-column: 1; }
+.watch-layout .watch-copy { min-width: 0; }
+.watch-layout .related { min-width: 0; }
+.watch-layout .related .feed-heading { margin-top: 0; }
+.watch-screen .embedded-player-frame { min-height: 200px; }
+.watch-title-block h1 { margin: 0; letter-spacing: -.025em; font-size: clamp(22px, 4vw, 29px); line-height: 1.14; overflow-wrap: anywhere; }
+.watch-title-block { margin: 14px 0; }
+.watch-metrics { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+.watch-creator-row,
+.watch-follow,
+.watch-creator,
+.watch-actions { display: flex; align-items: center; gap: 8px; }
+.watch-creator-row { justify-content: space-between; border-top: 1px solid var(--line); padding-top: 10px; }
+.watch-creator { flex: 1; min-width: 0; min-height: 44px; font-size: 14px; }
+.watch-creator strong { overflow-wrap: anywhere; }
+.watch-creator .brand { flex: none; margin: 0; }
+.watch-follow { flex-shrink: 0; }
+.watch-follow button, .watch-actions button, .watch-actions a { font-size: 13px; padding-inline: 12px; }
+.watch-actions { flex-wrap: wrap; margin: 10px 0 0; }
+.watch-source { color: var(--accent); border-color: #654132; }
+.watch-player-note { color: var(--muted); font-size: 12px; line-height: 1.45; margin: 8px 0 0; }
+.watch-sections { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 15px; border-top: 1px solid var(--line); padding-top: 10px; }
+.watch-sections button { min-height: 44px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-2); font-weight: 650; font-size: 13px; }
+.watch-sections button[aria-pressed="true"] { background: #38261f; color: #ffbb96; border-color: #654132; }
+.watch-section { margin: 10px 0 20px; }
+.watch-section .desc { overflow-wrap: anywhere; font-size: 14px; }
+.watch-section .subline { line-height: 1.5; }
+.watch-comment { border-bottom: 1px solid var(--line); padding: 7px 2px; overflow-wrap: anywhere; }
+.watch-comment strong { color: var(--text); font-size: 13px; }
+.watch-comment p { margin: 5px 0 7px; }
+.watch-error, .watch-wait { padding: 14px 0; color: var(--muted); }
+.watch-error .ghost { color: var(--accent); }
+@media (max-width: 759px) {
+  .main:has(.watch-screen) { padding-bottom: calc(22px + env(safe-area-inset-bottom)); }
+  .app:has(.watch-screen) .tabbar { display: none; }
+  .app:has(.watch-screen) .toast { bottom: calc(12px + env(safe-area-inset-bottom)); }
+  .watch-player { margin-inline: calc(-1 * max(16px, env(safe-area-inset-left))) calc(-1 * max(16px, env(safe-area-inset-right))); }
+  .watch-player .player-frame { border-radius: 0; }
+  .watch-layout .related { margin-top: 18px; }
+}
+@media (min-width: 760px) {
+  .watch-layout { gap: 8px 22px; }
+  .watch-layout:not(:has(.related)) { grid-template-columns: minmax(0, 1fr); }
+  .watch-layout .related .cards { grid-template-columns: minmax(0, 1fr); }
+  .watch-layout .watch-title-block { margin-top: 5px; }
 }

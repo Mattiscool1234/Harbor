@@ -559,36 +559,63 @@ function labelOf(category: string) {
   return LABELS[category] || category;
 }
 
-export function EmbedFrame({ title, src, seekTo, onTime }: { title: string; src: string; seekTo?: { n: number; seconds: number } | null; onTime?: (seconds: number) => void }) {
+export function EmbedFrame({ title, src, seekTo, onTime, onProgress }: {
+  title: string;
+  src: string;
+  seekTo?: { n: number; seconds: number } | null;
+  onTime?: (seconds: number) => void;
+  onProgress?: (seconds: number, duration: number, completed: boolean) => void;
+}) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const [liveSrc, setLiveSrc] = useState(src);
   const timeRef = useRef(onTime);
+  const progressRef = useRef(onProgress);
+  const lastReport = useRef(0);
+  const ended = useRef(false);
   timeRef.current = onTime;
-  useEffect(() => setLiveSrc(src), [src]);
+  progressRef.current = onProgress;
+  const origin = new URL(src).origin;
+  const youtube = origin === "https://www.youtube-nocookie.com" || origin === "https://www.youtube.com";
+  useEffect(() => {
+    setLiveSrc(src);
+    lastReport.current = 0;
+    ended.current = false;
+  }, [src]);
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      let data = event.data as { info?: { currentTime?: number }; event?: string };
+      if (event.origin !== origin || event.source !== frameRef.current?.contentWindow) return;
+      let data = event.data as { info?: { currentTime?: number; duration?: number; playerState?: number }; event?: string };
       if (typeof event.data === "string") {
         try { data = JSON.parse(event.data); } catch { return; }
       }
       const time = data?.info?.currentTime;
-      if (typeof time === "number" && time > 0) timeRef.current?.(time);
+      if (typeof time !== "number" || !Number.isFinite(time) || time <= 0) return;
+      timeRef.current?.(time);
+      const duration = data.info?.duration;
+      if (!youtube || typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0 || ended.current) return;
+      const completed = data.info?.playerState === 0 && time / duration >= .98;
+      const moving = data.info?.playerState === 1 || data.info?.playerState === 2;
+      if (completed || (moving && Math.abs(time - lastReport.current) >= 12)) {
+        ended.current = completed;
+        lastReport.current = time;
+        progressRef.current?.(Math.min(duration, time), duration, completed);
+      }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, []);
+  }, [origin, youtube]);
   useEffect(() => {
     if (!seekTo) return;
     const frame = frameRef.current;
-    if (src.includes("youtube") && frame?.contentWindow) {
-      frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "seekTo", args: [seekTo.seconds, true] }), "*");
+    if (youtube && frame?.contentWindow) {
+      frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "seekTo", args: [seekTo.seconds, true] }), origin);
     }
     const next = embedSrcAt(src, seekTo.seconds);
     if (next) setLiveSrc(next);
-  }, [seekTo?.n, src]);
+  }, [seekTo?.n, src, origin, youtube]);
   return (
     <div className="player-shell">
-      <div className="player-frame">
+      <div className="player-frame embedded-player-frame">
         <iframe
           ref={frameRef}
           className="embed-frame"
@@ -598,7 +625,7 @@ export function EmbedFrame({ title, src, seekTo, onTime }: { title: string; src:
           allowFullScreen
           referrerPolicy="strict-origin-when-cross-origin"
           onLoad={() => {
-            frameRef.current?.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: 1 }), "*");
+            if (youtube) frameRef.current?.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: 1 }), origin);
           }}
         />
       </div>

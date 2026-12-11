@@ -22,10 +22,12 @@ export function routeEmbed(source: string, id: string): EmbedTarget | null {
 }
 
 /** Iframe URL loaded by the viewer's browser, not by the server. */
-export function embedFrameSrc(target: EmbedTarget, parentHost: string): string {
+export function embedFrameSrc(target: EmbedTarget, parentHost: string, parentOrigin?: string): string {
   const parent = parentHost.replace(/:\d+$/, "") || "localhost";
   if (target.provider === "youtube") {
-    return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(target.id)}?playsinline=1&enablejsapi=1`;
+    const params = new URLSearchParams({ playsinline: "1", enablejsapi: "1" });
+    if (parentOrigin) params.set("origin", parentOrigin);
+    return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(target.id)}?${params}`;
   }
   if (target.provider === "rumble") {
     return `https://rumble.com/embed/${encodeURIComponent(target.id)}/`;

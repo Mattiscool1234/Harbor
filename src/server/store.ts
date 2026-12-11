@@ -16,35 +16,26 @@ function pepper(): string {
 }
 
 export function assertEnv() {
-  if (!process.env.FAMILY_PASSCODE) {
-    console.error("Harbor needs FAMILY_PASSCODE. Set it to a phrase your family will type once on each device.");
-    process.exit(1);
-  }
   if ((process.env.SESSION_PEPPER || "").trim().length < 16) {
     console.error("Harbor needs SESSION_PEPPER, a long random string. Render can generate it. It is not stored on disk.");
     process.exit(1);
   }
 }
 
-export function passcodeTag(): string {
-  return createHmac("sha256", pepper()).update(`pass:${process.env.FAMILY_PASSCODE || ""}`).digest("hex").slice(0, 20);
-}
-
 export function signGate(deviceSecret: string): string {
-  return createHmac("sha256", pepper()).update(`${deviceSecret}.${passcodeTag()}`).digest("hex");
+  return createHmac("sha256", pepper()).update(`device-gate:v2:${deviceSecret}`).digest("hex");
 }
 
 export function gateMatches(deviceSecret: string, presented: string): boolean {
-  const expected = signGate(deviceSecret);
-  const a = Buffer.from(expected);
-  const b = Buffer.from(presented);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-export function passcodeOk(input: string): boolean {
-  const expected = createHash("sha256").update(process.env.FAMILY_PASSCODE || "").digest();
-  const given = createHash("sha256").update(input).digest();
-  return timingSafeEqual(expected, given);
+  if (!/^[a-f0-9]{64}$/.test(presented)) return false;
+  const given = Buffer.from(presented, "hex");
+  if (timingSafeEqual(Buffer.from(signGate(deviceSecret), "hex"), given)) return true;
+  // Transitional support for previously authorized browsers. No passcode login endpoint remains.
+  const legacy = process.env.FAMILY_PASSCODE;
+  if (!legacy) return false;
+  const tag = createHmac("sha256", pepper()).update(`pass:${legacy}`).digest("hex").slice(0, 20);
+  const previous = createHmac("sha256", pepper()).update(`${deviceSecret}.${tag}`).digest();
+  return timingSafeEqual(previous, given);
 }
 
 function keyFor(deviceSecret: string, profileId: string, accountId: string): Buffer {
