@@ -7,6 +7,7 @@ import { formatDuration } from "../shared/time";
 import { api } from "./api";
 import { SPONSOR_CATEGORIES } from "./library";
 import { absoluteOffset, behindLive, mediaTimeForOffset, seekableOf, streamStartMs } from "./live-resume";
+import { allowPip, pipActive, prefersNativeHls, togglePip, type PipVideo } from "./pip";
 
 const LABELS: Record<string, string> = Object.fromEntries(SPONSOR_CATEGORIES.map((item) => [item.id, item.label]));
 const COLORS: Record<string, string> = Object.fromEntries(SPONSOR_CATEGORIES.map((item) => [item.id, item.color]));
@@ -27,6 +28,7 @@ export function Player({
   liveOffset = 0,
   sourceUrl,
   sourceMime,
+  onNext,
 }: {
   details: VideoDetails;
   startAt: number;
@@ -45,6 +47,8 @@ export function Player({
   liveOffset?: number;
   sourceUrl?: string;
   sourceMime?: string;
+  /** Next video in a playlist, for the lock screen and picture-in-picture controls. */
+  onNext?: () => void;
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -69,6 +73,7 @@ export function Player({
   const liveOffsetRef = useRef(liveOffset);
   liveOffsetRef.current = liveOffset;
   const [behind, setBehind] = useState(0);
+  const [pipOn, setPipOn] = useState(false);
   const failRef = useRef(onStreamFailed);
   failRef.current = onStreamFailed;
   function reportStreamFailure() {
@@ -110,11 +115,12 @@ export function Player({
     usingProxy.current = false;
     let hls: Hls | null = null;
     const target = () => (audioOnly ? audio : video);
-    const safariNative = /Safari/i.test(navigator.userAgent) && !/Chrome|Chromium|Edg|Android/i.test(navigator.userAgent);
+    const nativeHls = prefersNativeHls(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
+    allowPip(video);
     if (sourceUrl) {
       const localHls = /mpegurl|m3u8/i.test(sourceMime || "");
       const el = audioOnly ? audio : video;
-      if (localHls && !safariNative && Hls.isSupported()) {
+      if (localHls && !nativeHls && Hls.isSupported()) {
         hls = new Hls();
         hls.loadSource(sourceUrl);
         hls.attachMedia(el);
@@ -135,7 +141,7 @@ export function Player({
     const isHls = Boolean(hlsDirect) && (!chosen || /mpegurl|m3u8/i.test(chosen.mime + chosen.url));
     const direct = isHls ? hlsDirect! : chosen?.url || mediaUrl;
     const proxied = isHls ? details.hlsProxyUrl : chosen?.proxyUrl;
-    const url = isHls && !safariNative ? proxied || direct : direct;
+    const url = isHls && !nativeHls ? proxied || direct : direct;
 
     function attach(src: string, viaHls: boolean) {
       hls?.destroy();
@@ -143,7 +149,7 @@ export function Player({
       video!.removeAttribute("src");
       audio!.removeAttribute("src");
       const el = audioOnly ? audio! : video!;
-      if (viaHls && !safariNative && Hls.isSupported()) {
+      if (viaHls && !nativeHls && Hls.isSupported()) {
         hls = new Hls({ enableWorker: true, startPosition: details.live ? -1 : 0, liveDurationInfinity: Boolean(details.live) });
         hls.loadSource(src);
         hls.attachMedia(el);
@@ -210,6 +216,7 @@ export function Player({
       }
     };
     const onVis = () => {
+      if (pipActive(videoRef.current as PipVideo | null)) return;
       if (document.visibilityState === "hidden") capture();
       else restore();
     };
@@ -263,6 +270,17 @@ export function Player({
       lastTime.current = time;
       if (length > 0 && Math.floor(time) % 5 === 0) {
         onProgress(time, length, time / length >= 0.9);
+        if ("mediaSession" in navigator && "setPositionState" in navigator.mediaSession) {
+          try {
+            navigator.mediaSession.setPositionState({
+              duration: length,
+              playbackRate: el.playbackRate || 1,
+              position: Math.min(time, length),
+            });
+          } catch {
+            /* a live stream has no finite duration */
+          }
+        }
       }
     };
     const onEnded = () => {
@@ -347,11 +365,38 @@ export function Player({
         /* some browsers reject a handler */
       }
     };
-    safe("play", () => el.play());
-    safe("pause", () => el.pause());
+    safe("play", () => {
+      navigator.mediaSession.playbackState = "playing";
+      void el.play();
+    });
+    safe("pause", () => {
+      navigator.mediaSession.playbackState = "paused";
+      el.pause();
+    });
     safe("seekbackward", () => nudge(el, -skipSeconds, "back"));
     safe("seekforward", () => nudge(el, skipSeconds, "fwd"));
-  }, [details.title, details.channel.name, details.thumbnail, audioOnly, skipSeconds]);
+    try {
+      navigator.mediaSession.setActionHandler("seekto", (info) => {
+        if (typeof info.seekTime === "number") el.currentTime = info.seekTime;
+      });
+    } catch {
+      /* seekto is missing on some phones */
+    }
+    try {
+      navigator.mediaSession.setActionHandler("nexttrack", onNext ? () => onNext() : null);
+    } catch {
+      /* next is missing when there is no playlist */
+    }
+    const onPlay = () => { navigator.mediaSession.playbackState = "playing"; };
+    const onPause = () => { navigator.mediaSession.playbackState = "paused"; };
+    el.addEventListener("play", onPlay);
+    el.addEventListener("pause", onPause);
+    return () => {
+      el.removeEventListener("play", onPlay);
+      el.removeEventListener("pause", onPause);
+      try { navigator.mediaSession.setActionHandler("nexttrack", null); } catch { /* ignore */ }
+    };
+  }, [details.title, details.channel.name, details.thumbnail, audioOnly, skipSeconds, onNext]);
 
   function showToast(text: string, undo: () => void) {
     setToast({ text, undo });
@@ -390,18 +435,28 @@ export function Player({
     }
   }
 
-  function pip() {
-    const video = videoRef.current as HTMLVideoElement & { webkitSetPresentationMode?: (mode: string) => void; webkitPresentationMode?: string };
+  useEffect(() => {
+    const video = videoRef.current as PipVideo | null;
     if (!video) return;
-    if (document.pictureInPictureElement) {
-      document.exitPictureInPicture().catch(() => undefined);
-      return;
-    }
-    if (video.requestPictureInPicture) {
-      video.requestPictureInPicture().catch(() => video.webkitSetPresentationMode?.("picture-in-picture"));
-    } else {
-      video.webkitSetPresentationMode?.(video.webkitPresentationMode === "picture-in-picture" ? "inline" : "picture-in-picture");
-    }
+    allowPip(video);
+    const sync = () => setPipOn(pipActive(video));
+    video.addEventListener("enterpictureinpicture", sync);
+    video.addEventListener("leavepictureinpicture", sync);
+    video.addEventListener("webkitpresentationmodechanged", sync);
+    return () => {
+      video.removeEventListener("enterpictureinpicture", sync);
+      video.removeEventListener("leavepictureinpicture", sync);
+      video.removeEventListener("webkitpresentationmodechanged", sync);
+    };
+  }, [details.id]);
+
+  function pip() {
+    const video = videoRef.current as PipVideo | null;
+    if (!video) return;
+    allowPip(video);
+    void togglePip(video).then(() => setPipOn(pipActive(video))).catch(() => {
+      setError("Picture in picture isn't available for this video.");
+    });
   }
 
   function onSurfaceTap(event: PointerEvent<HTMLDivElement>) {
@@ -426,7 +481,7 @@ export function Player({
   return (
     <div className={`player-shell ${theater ? "is-theater" : ""}`} ref={frameRef}>
       <div className="player-frame" onPointerUp={onSurfaceTap}>
-        <video ref={videoRef} playsInline poster={details.thumbnail} className={audioOnly ? "hidden-media" : ""} />
+        <video ref={videoRef} playsInline disablePictureInPicture={false} poster={details.thumbnail} className={audioOnly ? "hidden-media" : ""} />
         <audio ref={audioRef} className="hidden-media" />
         {audioOnly && details.thumbnail && <img className="audio-poster" src={details.thumbnail} alt="" referrerPolicy="no-referrer" />}
         {flash && <div className={`seek-flash ${flash}`}>{flash === "back" ? `−${skipSeconds}s` : `+${skipSeconds}s`}</div>}
@@ -450,6 +505,11 @@ export function Player({
           <button type="button" className="icon-btn" onClick={() => toggle()} aria-label={playing ? "Pause" : "Play"}>
             {playing ? "❚❚" : "▶"}
           </button>
+          {!audioOnly && (
+            <button type="button" className={`icon-btn pip-btn ${pipOn ? "on" : ""}`} onClick={pip} aria-label="Picture in picture" aria-pressed={pipOn}>
+              PiP
+            </button>
+          )}
           <button type="button" className="icon-btn" onClick={() => activeEl() && nudge(activeEl()!, -skipSeconds, "back")} aria-label="Back">
             −{skipSeconds}
           </button>
@@ -526,9 +586,6 @@ export function Player({
           </button>
           <button type="button" className="icon-btn desktop-only" onClick={onTheater} aria-label="Theater">
             {theater ? "Exit" : "Theater"}
-          </button>
-          <button type="button" className="icon-btn" onClick={pip} aria-label="Picture in picture">
-            PiP
           </button>
           <button type="button" className="icon-btn" onClick={fullscreen} aria-label="Fullscreen">
             Full

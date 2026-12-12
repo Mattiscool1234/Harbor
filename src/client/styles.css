@@ -268,6 +268,7 @@ img { max-width: 100%; display: block; }
   flex-wrap: wrap;
 }
 .controls .icon-btn { background: rgba(255,255,255,.14); min-width: 36px; }
+.controls .pip-btn { flex: none; }
 .scrub { position: relative; flex: 1; min-width: 120px; height: 22px; }
 .track { position: absolute; left: 0; right: 0; top: 9px; height: 4px; background: rgba(255,255,255,.3); border-radius: 4px; overflow: hidden; }
 .track b { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); }
