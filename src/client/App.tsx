@@ -1146,6 +1146,12 @@ function WatchPage() {
               chapters={chapters}
               seekTo={seek}
               onClock={setClock}
+              onNext={playlistId ? () => {
+                const list = lib.playlists.find((item) => item.id === playlistId);
+                const index = list?.items.findIndex((item) => item.source === details.source && item.id === details.id) ?? -1;
+                const following = index >= 0 ? list?.items[index + 1] : undefined;
+                if (following) navigate(`/watch/${following.source}/${encodeURIComponent(following.id)}?playlist=${playlistId}`);
+              } : undefined}
             />
           )}
           </div>
@@ -1181,8 +1187,8 @@ function WatchPage() {
             </div>
             {mode === "embed"
               ? <p className="watch-player-note">{source === "youtube"
-                ? "Tap Play to watch here. If it won’t play, use Actions to open it in YouTube."
-                : `Watch here using the official ${sourceName} player.`}</p>
+                ? "Tap Play to watch here. Picture in picture isn’t available in YouTube’s player. If it won’t play, use Actions to open it in YouTube."
+                : `Watch here using the official ${sourceName} player. Picture in picture isn’t available for this embedded player.`}</p>
               : details.warning && <p className="watch-player-note" role="status">{details.warning}</p>}
             {directAvailable && downloadChoices(details).length > 0 && <DownloadBar details={details} profileId={lib.profile.id} onMessage={lib.showToast} />}
             <div className="watch-sections" role="group" aria-label="About this video">
